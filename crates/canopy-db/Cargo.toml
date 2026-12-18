@@ -1,0 +1,13 @@
+[package]
+name = "canopy-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-allocation, zero-copy #![no_std] vehicle/ECU/PID/DTC binary knowledge database."
+
+[features]
+default = []
+alloc = []
+
+[dependencies]
+canopy-proto = { workspace = true }

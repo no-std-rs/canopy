@@ -1,0 +1,13 @@
+[package]
+name = "canopy-emu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic #![no_std] multi-brand OBD-II / UDS / CAN vehicle and ECU emulator with discrepancy tracing."
+
+[features]
+default = []
+
+[dependencies]
+canopy-proto = { workspace = true, features = ["alloc"] }
+canopy-db = { workspace = true }

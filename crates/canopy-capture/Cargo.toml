@@ -1,0 +1,13 @@
+[package]
+name = "canopy-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room #![no_std] read-only vehicle scanner, session snapshot store, and diff processor."
+
+[features]
+default = []
+
+[dependencies]
+canopy-proto = { workspace = true, features = ["alloc"] }
+canopy-db = { workspace = true }

@@ -1,0 +1,29 @@
+#![no_std]
+//! Zero-allocation `#![no_std]` automotive diagnostic protocol primitives.
+//!
+//! Covers CAN / CAN-FD framing, ISO-TP (ISO 15765-2), SAE J1979 OBD-II,
+//! ISO 14229 UDS, SAE J2012 DTCs, multi-brand link-layer descriptors,
+//! and strict read-only safety validation.
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+pub mod brand;
+pub mod can;
+pub mod dbc;
+pub mod dtc;
+pub mod isotp;
+pub mod link;
+pub mod obd;
+pub mod uds;
+
+pub use brand::Brand;
+pub use can::{CanFrame, CanId};
+pub use dbc::DbcSignalSpec;
+pub use dtc::{Dtc, DtcCategory, DtcStatusMask, UdsDtc};
+pub use isotp::{FlowStatus, IsoTpError, IsoTpRx, IsoTpTx};
+pub use link::{CanBitrate, CanPhy, LinkConfig, LinkProtocol, ObdPins};
+pub use obd::{ObdMode, ObdReadRequest, PidValue};
+pub use uds::{
+    NegativeResponseCode, ReadOnlyViolation, UdsReadRequest, UdsService, check_read_only_uds,
+};

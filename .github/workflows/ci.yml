@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    name: Stable Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked --workspace
+      - name: Validate all 28 emulated brands & read-only guardrails
+        run: cargo run --locked -p canopy-cli -- validate-all
+
+  nostd:
+    name: Bare-metal no_std
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: stable
+          targets: riscv32imc-unknown-none-elf,thumbv7em-none-eabi
+      - name: Verify zero-alloc #![no_std] (ESP32 RISC-V)
+        run: cargo check --locked --target riscv32imc-unknown-none-elf -p canopy-proto -p canopy-db --no-default-features
+      - name: Verify #![no_std] + alloc (ESP32 RISC-V)
+        run: cargo check --locked --target riscv32imc-unknown-none-elf -p canopy-proto -p canopy-db -p canopy-emu -p canopy-capture -p canopy-adapters --no-default-features
+      - name: Verify #![no_std] + alloc (ARM Cortex-M4F)
+        run: cargo check --locked --target thumbv7em-none-eabi -p canopy-proto -p canopy-db -p canopy-emu -p canopy-capture -p canopy-adapters --no-default-features
+
+  xval:
+    name: 3P OBD/UDS cross-validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: stable
+      - name: Cross-validate against python-OBD & udsoncan
+        run: |
+          python3 -m pip install --no-cache-dir obd udsoncan pyserial
+          cargo build --locked -p canopy-cli
+          python3 tools/cross_validate_3p.py

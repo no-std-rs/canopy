@@ -1,0 +1,12 @@
+[package]
+name = "canopy-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-allocation #![no_std] OBD-II, UDS, ISO-TP, CAN/CAN-FD, and multi-protocol automotive wire definitions."
+
+[features]
+default = []
+alloc = []
+
+[dependencies]

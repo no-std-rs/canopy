@@ -1,0 +1,13 @@
+/target
+/.local
+**/*.rs.bk
+*.vdb
+*.so
+*.apk
+*.bin
+*.dat
+*.log
+*.jsonl
+.DS_Store
+__pycache__/
+*.pyc

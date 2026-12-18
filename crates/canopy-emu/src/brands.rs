@@ -1,0 +1,3196 @@
+//! Multi-brand realistic virtual vehicle profiles for all 28 supported brands.
+
+use alloc::{collections::BTreeMap, vec, vec::Vec};
+use canopy_proto::{Brand, CanId, LinkConfig, UdsDtc};
+
+use crate::{
+    ecu::{EcuConfig, make_dtc},
+    vehicle::VehicleEmulator,
+};
+
+fn default_engine_pids(
+    rpm: u16,
+    coolant_c: i16,
+    speed_kmh: u8,
+    battery_mv: u16,
+) -> BTreeMap<u8, Vec<u8>> {
+    let mut m = BTreeMap::new();
+    let rpm_raw = rpm.saturating_mul(4).to_be_bytes();
+    let batt_raw = battery_mv.to_be_bytes();
+    m.insert(0x04, vec![58]); // ~22.7% engine load
+    m.insert(0x05, vec![(coolant_c + 40).clamp(0, 255) as u8]);
+    m.insert(0x06, vec![130]); // +1.56% STFT B1
+    m.insert(0x07, vec![126]); // -1.56% LTFT B1
+    m.insert(0x0B, vec![34]); // 34 kPa MAP
+    m.insert(0x0C, rpm_raw.to_vec());
+    m.insert(0x0D, vec![speed_kmh]);
+    m.insert(0x0E, vec![148]); // +10 deg timing advance
+    m.insert(0x0F, vec![62]); // 22 C intake air temp
+    m.insert(0x10, vec![0x01, 0xA4]); // 4.20 g/s MAF
+    m.insert(0x11, vec![38]); // ~14.9% throttle
+    m.insert(0x1F, vec![0x01, 0x2C]); // 300s runtime
+    m.insert(0x21, vec![0x00, 0x00]); // 0 km MIL distance
+    m.insert(0x2F, vec![168]); // ~65.9% fuel level
+    m.insert(0x33, vec![101]); // 101 kPa baro
+    m.insert(0x42, batt_raw.to_vec());
+    m.insert(0x46, vec![58]); // 18 C ambient
+    m.insert(0x5C, vec![132]); // 92 C oil temp
+    m
+}
+
+#[allow(clippy::too_many_arguments)]
+fn std_ecu(
+    short: &str,
+    long: &str,
+    subsystem: &str,
+    link: LinkConfig,
+    req: u16,
+    resp: u16,
+    vin: &str,
+    dtcs: Vec<UdsDtc>,
+) -> EcuConfig {
+    let mut cfg = EcuConfig::new(
+        short,
+        long,
+        subsystem,
+        link,
+        CanId::Standard(req),
+        CanId::Standard(resp),
+    );
+    cfg.vin = Some(alloc::string::ToString::to_string(vin));
+    cfg.dtcs = dtcs;
+    cfg
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ext_ecu(
+    short: &str,
+    long: &str,
+    subsystem: &str,
+    link: LinkConfig,
+    req: u32,
+    resp: u32,
+    vin: &str,
+    dtcs: Vec<UdsDtc>,
+) -> EcuConfig {
+    let mut cfg = EcuConfig::new(
+        short,
+        long,
+        subsystem,
+        link,
+        CanId::Extended(req),
+        CanId::Extended(resp),
+    );
+    cfg.vin = Some(alloc::string::ToString::to_string(vin));
+    cfg.dtcs = dtcs;
+    cfg
+}
+
+/// Construct a deterministic multi-ECU virtual vehicle for any of the 28 supported brands.
+pub fn build_brand_vehicle(brand: Brand) -> VehicleEmulator {
+    match brand {
+        Brand::Jlr => build_jlr_lr4(),
+        Brand::Toyota => build_toyota_prius_plus(),
+        Brand::Nissan => build_nissan(),
+        Brand::Honda => build_honda_ext29(),
+        Brand::Vag => build_vag(),
+        Brand::Bmw => build_bmw(),
+        Brand::MercedesBenz => {
+            build_mercedes(Brand::MercedesBenz, "W212 E350", "WDDHF5KB0EA000001")
+        }
+        Brand::Sprinter => build_mercedes(
+            Brand::Sprinter,
+            "Sprinter W906 316 CDI",
+            "WDB9066351S000001",
+        ),
+        Brand::Ford => build_ford(),
+        Brand::Volvo => build_volvo(),
+        Brand::Gm => build_gm(),
+        Brand::Hyundai => build_hyundai(),
+        Brand::Mazda => build_standard_multi_ecu(
+            brand,
+            "Mazda CX-5 SkyActiv",
+            2018,
+            "JM3KFBCM0J0000001",
+            700,
+            89,
+            14150,
+        ),
+        Brand::Mitsubishi => build_standard_multi_ecu(
+            brand,
+            "Mitsubishi Outlander",
+            2017,
+            "JA4AZ3A34HZ000001",
+            740,
+            87,
+            14050,
+        ),
+        Brand::Opel => build_opel(),
+        Brand::Porsche => build_porsche(),
+        Brand::Psa => build_psa(),
+        Brand::Renault => build_renault(),
+        Brand::Subaru => build_subaru(),
+        Brand::Suzuki => build_standard_multi_ecu(
+            brand,
+            "Suzuki Vitara 1.4T",
+            2019,
+            "TSMLYDA1S00000001",
+            730,
+            88,
+            14100,
+        ),
+        Brand::Fiat => build_fiat(),
+        Brand::Chrysler => build_chrysler(),
+        Brand::Daewoo => build_standard_multi_ecu(
+            brand,
+            "Daewoo Lacetti",
+            2008,
+            "KL1NF196J8K000001",
+            800,
+            89,
+            13900,
+        ),
+        Brand::Holden => build_standard_multi_ecu(
+            brand,
+            "Holden Commodore VF",
+            2015,
+            "6G1FB5E36FL000001",
+            670,
+            92,
+            14150,
+        ),
+        Brand::Isuzu => build_standard_multi_ecu(
+            brand,
+            "Isuzu D-Max 3.0D",
+            2018,
+            "MPATFS85JHT000001",
+            710,
+            86,
+            14000,
+        ),
+        Brand::Saab => build_standard_multi_ecu(
+            brand,
+            "Saab 9-3 2.0T",
+            2010,
+            "YS3FB49Y0A1000001",
+            770,
+            91,
+            14000,
+        ),
+        Brand::Smart => build_standard_multi_ecu(
+            brand,
+            "Smart Fortwo 453",
+            2017,
+            "WME4533441K000001",
+            820,
+            88,
+            14150,
+        ),
+        Brand::GenericObd => build_standard_multi_ecu(
+            brand,
+            "Generic SAE J1979 Reference Vehicle",
+            2020,
+            "1CAN0PY0000000001",
+            750,
+            90,
+            14200,
+        ),
+    }
+}
+
+/// 2012 Land Rover Discovery 4 / LR4 (5.0 V8 508PN) — 32-ECU HS-CAN + MS-CAN topology.
+fn build_jlr_lr4() -> VehicleEmulator {
+    let vin = "SALAK2D40CA000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let ms = LinkConfig::MS_CAN_125K;
+
+    let mut ecm = std_ecu(
+        "ECM",
+        "Engine Control Module (508PN V8 5.0)",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0137", 0x00, 0x04)], // Pending O2 Bank 1 Sensor 2
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(640, 92, 0, 14250);
+    ecm.mode01_pids.insert(0x23, 350u16.to_be_bytes().to_vec()); // Fuel rail gauge pressure: 3500 kPa (raw * 10)
+    ecm.mode01_pids.insert(0x2F, vec![178]); // Fuel tank level: ~69.8% (178 * 100 / 255)
+    ecm.uds_dids.insert(0xD100, vec![0x02, 0x80]); // Oil pressure / engine telemetry sample
+    // Authentic LR4 ECM live telemetry DIDs (cross-validated against OBDb LR4 + live app traces)
+    ecm.uds_dids.insert(0x033E, 3500u16.to_be_bytes().to_vec()); // Fuel rail pressure: 3500 kPa
+    ecm.uds_dids.insert(0x03E6, vec![68]); // Measured electronic oil level: 68 mm (OK)
+    ecm.uds_dids.insert(0x03F2, vec![78]); // Engine oil volume (~7.8 L)
+    ecm.uds_dids.insert(0x03F3, vec![130]); // Engine oil temp: 90 C (130 - 40)
+    ecm.uds_dids.insert(0x1310, 13000u16.to_be_bytes().to_vec()); // Estimated oil temp: 90.0 C (13000 / 100 - 40)
+
+    let mut tcm = std_ecu(
+        "TCM",
+        "Transmission Control Module (ZF 6HP28)",
+        "powertrain",
+        hs,
+        0x7E1,
+        0x7E9,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (640u16 * 4).to_be_bytes().to_vec());
+    tcm.mode01_pids.insert(0x0D, vec![0]);
+    tcm.uds_dids.insert(0x1E12, vec![0x00]); // Gear commanded: Park
+    tcm.uds_dids.insert(0x1E1F, vec![0x00]); // Gear engaged: Park
+    tcm.uds_dids.insert(0x1E69, vec![110]); // Gearbox oil temp: 70 C (110 - 40, OBDb LR4 + Car Scanner)
+    tcm.uds_dids.insert(0x1F12, vec![55]); // Torque converter temp: 70 C (55 * 2 - 40)
+
+    // Air Suspension / RLM: MY10+ Discovery 4 L319 uses 0x7D3 -> 0x7DB (verified against OBDb LR4 + live traces)
+    let mut rlm = std_ecu(
+        "RLM",
+        "Ride Level Control Module (Air Suspension)",
+        "chassis",
+        hs,
+        0x7D3,
+        0x7DB,
+        vin,
+        vec![],
+    );
+    rlm.uds_dids.insert(0x2B12, 185u16.to_be_bytes().to_vec()); // Ride height: 185 mm (Normal)
+    rlm.uds_dids.insert(0x3B01, vec![0x00, 0x00, 0x01, 0x00]); // Normal ride height state (256)
+    rlm.uds_dids.insert(0x3B03, vec![0x00, 215]); // FR air spring: 43.0 psi (215 / 5)
+    rlm.uds_dids.insert(0x3B04, vec![0x00, 212]); // FL air spring: 42.4 psi (212 / 5)
+    rlm.uds_dids.insert(0x3B05, vec![0x00, 225]); // RR air spring: 45.0 psi (225 / 5)
+    rlm.uds_dids.insert(0x3B06, vec![0x00, 224]); // RL air spring: 44.8 psi (224 / 5)
+    rlm.uds_dids.insert(0x3B07, 42u16.to_be_bytes().to_vec()); // Air compressor temp/status
+    rlm.uds_dids.insert(0x3B3C, vec![0x01]); // Height mode: Normal
+    rlm.uds_dids.insert(0x3B71, vec![185]); // Front ride height (mm)
+    rlm.uds_dids.insert(0x3B72, vec![190]); // Rear ride height (mm)
+    rlm.uds_dids.insert(0xD11A, vec![0x00]); // RLM status byte (OBDb LR4 + Car Scanner)
+    // Legacy L319/L322 RLM alias (0x747 -> 0x74F) kept for backwards compatibility with older tools
+    let mut rlm_legacy = rlm.clone();
+    rlm_legacy.short_name = "RLM_ALT".into();
+    rlm_legacy.request_id = CanId::standard(0x747).unwrap();
+    rlm_legacy.response_id = CanId::standard(0x74F).unwrap();
+
+    // Rear Differential Control Module (RDCM): MY10+ L319 uses 0x795 -> 0x79D (verified against OBDb LR4 + live traces)
+    let mut rdcm = std_ecu(
+        "RDCM",
+        "Rear Differential Control Module",
+        "drivetrain",
+        hs,
+        0x795,
+        0x79D,
+        vin,
+        vec![],
+    );
+    rdcm.uds_dids.insert(0x1E88, vec![0x00, 0x00]);
+    rdcm.uds_dids.insert(0x1E89, vec![0x00, 0x00]);
+    rdcm.uds_dids.insert(0x1E8A, vec![94]); // Rear e-diff temp: 54 C (94 - 40)
+    rdcm.uds_dids.insert(0xD120, vec![0x00]); // RDCM status byte (Car Scanner)
+    let mut rdcm_legacy = rdcm.clone();
+    rdcm_legacy.short_name = "RDCM_ALT".into();
+    rdcm_legacy.request_id = CanId::standard(0x793).unwrap();
+    rdcm_legacy.response_id = CanId::standard(0x79B).unwrap();
+
+    let mut abs = std_ecu(
+        "ABS",
+        "Anti-lock Braking System",
+        "chassis",
+        hs,
+        0x760,
+        0x768,
+        vin,
+        vec![],
+    );
+    // 4-corner wheel speeds (km/h, verified via OBDb LR4 + Car Scanner)
+    abs.uds_dids.insert(0x2B06, vec![0]);
+    abs.uds_dids.insert(0x2B07, vec![0]);
+    abs.uds_dids.insert(0x2B08, vec![0]);
+    abs.uds_dids.insert(0x2B09, vec![0]);
+
+    let mut atcm = std_ecu(
+        "ATCM",
+        "All Terrain Control Module",
+        "chassis",
+        hs,
+        0x792,
+        0x79A,
+        vin,
+        vec![],
+    );
+    // Terrain Response program distance counters (24-bit, OBDb LR4 + Car Scanner)
+    atcm.uds_dids.insert(0x2A36, vec![0x00, 0x00, 0x00]);
+    atcm.uds_dids.insert(0x2A37, vec![0x00, 0x00, 0x00]);
+    atcm.uds_dids.insert(0x2A38, vec![0x00, 0x00, 0x00]);
+    atcm.uds_dids.insert(0x2A39, vec![0x00, 0x00, 0x00]);
+
+    let mut bcm = std_ecu(
+        "BCM",
+        "Body Control Module (CJB)",
+        "body",
+        hs,
+        0x726,
+        0x72E,
+        vin,
+        vec![
+            make_dtc("C1D21", 0x05, 0x28),
+            make_dtc("B1B01", 0x87, 0x28),
+            make_dtc("U0241", 0x00, 0x28),
+            make_dtc("B1C44", 0x67, 0x28),
+        ],
+    );
+    bcm.uds_dids.insert(0xFD2A, vec![0x00]); // Brake pedal released
+    bcm.uds_dids.insert(0xDD09, vec![0x00]); // Vehicle speed: 0 km/h
+    // TPMS 4-wheel + spare pressures (raw * 0.01373 bar) & temps (raw - 50 C)
+    bcm.uds_dids.insert(0x2076, 168u16.to_be_bytes().to_vec()); // FL 2.31 bar
+    bcm.uds_dids.insert(0x2077, 169u16.to_be_bytes().to_vec()); // FR 2.32 bar
+    bcm.uds_dids.insert(0x2078, 182u16.to_be_bytes().to_vec()); // RR 2.50 bar
+    bcm.uds_dids.insert(0x2079, 181u16.to_be_bytes().to_vec()); // RL 2.49 bar
+    bcm.uds_dids.insert(0x207A, 185u16.to_be_bytes().to_vec()); // Spare 2.54 bar
+    bcm.uds_dids.insert(0x2A0A, vec![74]); // FL tire temp: 24 C
+    bcm.uds_dids.insert(0x2A0B, vec![75]); // FR tire temp: 25 C
+    bcm.uds_dids.insert(0x2A0C, vec![73]); // RL tire temp: 23 C
+    bcm.uds_dids.insert(0x2A0D, vec![73]); // RR tire temp: 23 C
+
+    let mut ipc = std_ecu(
+        "IPC",
+        "Instrument Cluster Control Module",
+        "body",
+        hs,
+        0x720,
+        0x728,
+        vin,
+        vec![],
+    );
+    // Bench-confirmed JLR T5/X250 IPC Odometer DID 0x61BB: 24-bit BE * 0.1 km (128,953.0 km)
+    ipc.uds_dids.insert(0x61BB, vec![0x13, 0xAD, 0x3A]);
+
+    let ecus = vec![
+        ecm,
+        tcm,
+        abs,
+        std_ecu(
+            "SRS",
+            "Supplemental Inflatable Restraint System",
+            "safety",
+            hs,
+            0x737,
+            0x73F,
+            vin,
+            vec![],
+        ),
+        ipc,
+        rlm,
+        rlm_legacy,
+        std_ecu(
+            "SASM",
+            "Steering Angle Sensor Module",
+            "chassis",
+            hs,
+            0x797,
+            0x79F,
+            vin,
+            vec![],
+        ),
+        atcm,
+        std_ecu(
+            "HCM",
+            "Headlamp Control Module",
+            "lighting",
+            hs,
+            0x734,
+            0x73C,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "OCS",
+            "Occupant Classification System Module",
+            "safety",
+            hs,
+            0x765,
+            0x76D,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "PBM",
+            "Parking Brake Control Module",
+            "chassis",
+            hs,
+            0x764,
+            0x76C,
+            vin,
+            vec![],
+        ),
+        rdcm,
+        rdcm_legacy,
+        std_ecu(
+            "TCCM",
+            "Transfer Case Control Module",
+            "drivetrain",
+            hs,
+            0x746,
+            0x74E,
+            vin,
+            vec![],
+        ),
+        bcm,
+        // MS-CAN 125 kbps body & infotainment modules
+        std_ecu(
+            "DSM",
+            "Driver's Seat Module",
+            "comfort",
+            ms,
+            0x744,
+            0x74C,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "FCIM",
+            "Front Controls Interface Module (HVAC)",
+            "hvac",
+            ms,
+            0x7A7,
+            0x7AF,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "FCIMB",
+            "Front Controls Interface Module B (Audio)",
+            "infotainment",
+            ms,
+            0x7A8,
+            0x7B0,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "HCMB",
+            "Headlamp Control Module B",
+            "lighting",
+            ms,
+            0x735,
+            0x73D,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "HVAC",
+            "Heating Ventilation Air Conditioning Module",
+            "hvac",
+            ms,
+            0x733,
+            0x73B,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "RFA",
+            "Keyless Vehicle Module",
+            "security",
+            ms,
+            0x731,
+            0x739,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "PAM",
+            "Parking Assist Control Module",
+            "adas",
+            ms,
+            0x736,
+            0x73E,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "PDM",
+            "Passenger's Door Module",
+            "body",
+            ms,
+            0x741,
+            0x749,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "DDM",
+            "Driver's Door Module",
+            "body",
+            ms,
+            0x740,
+            0x748,
+            vin,
+            vec![make_dtc("B1163", 0x15, 0x09)], // Permanent left mirror heater
+        ),
+        std_ecu(
+            "FCDIM",
+            "Front Control/Display Interface Module",
+            "infotainment",
+            ms,
+            0x7A5,
+            0x7AD,
+            vin,
+            vec![make_dtc("B1D21", 0x13, 0x28)],
+        ),
+        std_ecu(
+            "IPMB",
+            "Image Processing Module B (Surround Cameras)",
+            "adas",
+            ms,
+            0x7B1,
+            0x7B9,
+            vin,
+            vec![
+                make_dtc("B12BE", 0x31, 0x28),
+                make_dtc("B12BE", 0x49, 0x28),
+                make_dtc("B12C0", 0x31, 0x28),
+            ],
+        ),
+        std_ecu(
+            "AAM",
+            "Audio Amplifier Module",
+            "infotainment",
+            ms,
+            0x782,
+            0x78A,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ACM",
+            "Audio Front Control Module",
+            "infotainment",
+            ms,
+            0x727,
+            0x72F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRM",
+            "Satellite Audio Unit Module",
+            "infotainment",
+            ms,
+            0x783,
+            0x78B,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "DABM",
+            "Digital Audio Broadcast Module",
+            "infotainment",
+            ms,
+            0x784,
+            0x78C,
+            vin,
+            vec![make_dtc("B1D21", 0x13, 0x28)],
+        ),
+        std_ecu(
+            "NCM",
+            "Navigation Control Module",
+            "infotainment",
+            ms,
+            0x748,
+            0x750,
+            vin,
+            vec![make_dtc("B1D21", 0x13, 0x28)],
+        ),
+        std_ecu(
+            "REM",
+            "Rear Entertainment Control Module",
+            "infotainment",
+            ms,
+            0x7A6,
+            0x7AE,
+            vin,
+            vec![make_dtc("B125E", 0x98, 0x28), make_dtc("B125F", 0x98, 0x28)],
+        ),
+        std_ecu(
+            "TVM",
+            "Television Module",
+            "infotainment",
+            ms,
+            0x785,
+            0x78D,
+            vin,
+            vec![make_dtc("B1D21", 0x13, 0x28)],
+        ),
+    ];
+
+    VehicleEmulator::new(
+        Brand::Jlr,
+        "Land Rover Discovery 4 / LR4 5.0 V8",
+        2012,
+        vin,
+        hs,
+        ecus,
+    )
+}
+
+/// 2014 Toyota Prius+ / Prius V (ZVW40, 2ZR-FXE Hybrid Synergy Drive).
+fn build_toyota_prius_plus() -> VehicleEmulator {
+    let vin = "JTDZS3EU003000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+
+    let mut ecm = std_ecu(
+        "ECM",
+        "Engine Control Module (2ZR-FXE)",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(1150, 82, 0, 14100);
+
+    let mut hv = std_ecu(
+        "HV_ECU",
+        "Hybrid Vehicle Control ECU",
+        "hybrid",
+        hs,
+        0x7E2,
+        0x7EA,
+        vin,
+        vec![],
+    );
+    hv.responds_to_obd_functional = true;
+    hv.mode01_pids
+        .insert(0x0C, (1150u16 * 4).to_be_bytes().to_vec());
+    hv.mode01_pids.insert(0x42, 14100u16.to_be_bytes().to_vec());
+    hv.mode01_pids.insert(0x5B, vec![160]); // Standard OBD-II HV Battery Remaining (~62.7% = 160*100/255)
+    // Hybrid SOC (~62.5% = 0xA0/255) & HV pack voltage (208.0V = 2080 * 0.1V)
+    hv.uds_dids.insert(0x0101, vec![0xA0, 0x08, 0x20]);
+
+    let mut hv_bat = std_ecu(
+        "HV_BAT",
+        "HV Battery Pack ECU (Li-Ion)",
+        "hybrid",
+        hs,
+        0x7E3,
+        0x7EB,
+        vin,
+        vec![],
+    );
+    hv_bat
+        .uds_dids
+        .insert(0x0181, vec![0x0E, 0xD8, 0x0E, 0xDC, 0x0E, 0xDA]); // Block voltages
+
+    // Authentic Toyota CAN gateway / diagnostic hub (0x700 -> 0x708, probed by Toyota_ReadVinCode_CAN)
+    let mut gw = std_ecu(
+        "GW",
+        "Toyota Network Gateway ECU",
+        "gateway",
+        hs,
+        0x700,
+        0x708,
+        vin,
+        vec![],
+    );
+    gw.uds_dids.insert(0x0103, vec![0x00, 0x02, 0x98, 0x10]); // Odometer: 170,000 km
+    gw.uds_dids.insert(0x1002, 11550u16.to_be_bytes().to_vec()); // 12V aux (~14.10 V)
+    gw.uds_dids.insert(0x1041, vec![195]); // Coolant temp at ignition (~81.9 C)
+    gw.uds_dids.insert(0x1046, vec![60]); // Cooling fan duty (~30%)
+
+    let ecus = vec![
+        ecm,
+        hv,
+        hv_bat,
+        gw,
+        std_ecu(
+            "ABS",
+            "ABS / VSC / Regenerative Brake ECU",
+            "chassis",
+            hs,
+            0x7B0,
+            0x7B8,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS",
+            "Airbag SRS Control Module",
+            "safety",
+            hs,
+            0x780,
+            0x788,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BCM",
+            "Main Body ECU",
+            "body",
+            hs,
+            0x750,
+            0x758,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPC",
+            "Combination Meter",
+            "body",
+            hs,
+            0x7C0,
+            0x7C8,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "HVAC",
+            "Air Conditioning Amplifier",
+            "hvac",
+            hs,
+            0x7C4,
+            0x7CC,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "TPMS",
+            "Tire Pressure / Smart Key ECU",
+            "chassis",
+            hs,
+            0x7A2,
+            0x7AA,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ADAS",
+            "Pre-Collision Radar / Front Camera",
+            "adas",
+            hs,
+            0x7D2,
+            0x7DA,
+            vin,
+            vec![],
+        ),
+        // Real-car ADAS / EPS / DSU ECUs verified against commaai/opendbc (MIT)
+        std_ecu(
+            "EPS",
+            "Electric Power Steering ECU",
+            "chassis",
+            hs,
+            0x7A1,
+            0x7A9,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "DSU",
+            "Driving Support Unit",
+            "adas",
+            hs,
+            0x791,
+            0x799,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "VSC",
+            "Vehicle Stability Control Secondary",
+            "chassis",
+            hs,
+            0x7D1,
+            0x7D9,
+            vin,
+            vec![],
+        ),
+    ];
+
+    let mut veh = VehicleEmulator::new(
+        Brand::Toyota,
+        "Toyota Prius+ / Prius V (ZVW40)",
+        2014,
+        vin,
+        hs,
+        ecus,
+    );
+
+    // Seed authentic ZVW40 Prius+ Dr. Prius / Hybrid Assistant KWP 0x21 live telemetry blocks
+    if let Some(hv_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "HV_ECU") {
+        // 0x21 0x61: MG1 temp (44C -> 84), after IG-ON (42C -> 82), max (46C -> 86), MG1 RPM (1600 -> 1600+16383)
+        let mg1_rpm = (1600i32 + 16383) as u16;
+        hv_ecu
+            .kwp_locals
+            .insert(0x61, vec![84, 82, 86, (mg1_rpm >> 8) as u8, mg1_rpm as u8]);
+        // 0x21 0x62: MG2 temp (41C -> 81), after IG-ON (40C -> 80), max (43C -> 83), MG2 RPM (0 -> 16383)
+        let mg2_rpm = 16383u16;
+        hv_ecu
+            .kwp_locals
+            .insert(0x62, vec![81, 80, 83, (mg2_rpm >> 8) as u8, mg2_rpm as u8]);
+        // 0x21 0x67: MG1 torque (u16 / 8 - 4096 Nm -> 32768 = 0.0 Nm)
+        hv_ecu
+            .kwp_locals
+            .insert(0x67, 32768u16.to_be_bytes().to_vec());
+        // 0x21 0x70 / 0x71: MG1 & MG2 Inverter temps (38C -> 78, 37C -> 77)
+        hv_ecu.kwp_locals.insert(0x70, vec![78, 76, 80, 0x01]);
+        hv_ecu.kwp_locals.insert(0x71, vec![77, 75, 79, 0x01]);
+        // 0x21 0x74: Boost converter upper/lower temps (39C/38C)
+        hv_ecu.kwp_locals.insert(0x74, vec![79, 78, 77, 81]);
+        // 0x21 0x75: Inverter water pump running + RPM (2400 RPM) + inverter coolant (36C -> 76)
+        hv_ecu
+            .kwp_locals
+            .insert(0x75, vec![0x10, (2400u16 >> 8) as u8, 2400u16 as u8, 76]);
+        // 0x21 0x7D: A/C compressor power (d[2] * 50 W -> 10 = 500 W)
+        hv_ecu.kwp_locals.insert(0x7D, vec![0x00, 0x00, 10]);
+        // 0x21 0x81: 14 HV battery block voltages V01..V14 (u16 BE: raw * 79.99 / 65535 V -> ~14.85..14.95 V/block)
+        let mut blk_v = Vec::with_capacity(28);
+        for b in 0..14u16 {
+            let raw_v: u16 = 12165 + (b % 5) * 14; // ~14.85..14.92 V -> pack ~208.4 V
+            blk_v.push((raw_v >> 8) as u8);
+            blk_v.push((raw_v & 0xFF) as u8);
+        }
+        hv_ecu.kwp_locals.insert(0x81, blk_v);
+        // 0x21 0x87: HV battery intake temp + TB1/TB2/TB3 (raw * 255.9 / 65535 - 50 -> ~24.5..26.5 C)
+        let mut blk_t = Vec::with_capacity(8);
+        for raw_t in [19070u16, 19450, 19620, 19480] {
+            blk_t.push((raw_t >> 8) as u8);
+            blk_t.push((raw_t & 0xFF) as u8);
+        }
+        hv_ecu.kwp_locals.insert(0x87, blk_t);
+        // 0x21 0x8A: HV battery pack current (queried by Prius Doctor on 0x7DF: u16/100 - 327.68 -> 0x7F06 = -2.50 A)
+        hv_ecu.kwp_locals.insert(0x8A, vec![0x7F, 0x06]);
+        // 0x21 0x8E: HV cooling fan speed (raw / 2 -> 70 = 35.0%) & relay ON (2-way verified: priuscan MIT + OBDb)
+        hv_ecu.kwp_locals.insert(0x8E, vec![70, 0x01]);
+        // 0x21 0x92: 15-byte Gen3/ZVW40 block summary (Min V=12165 @ 0-based blk 0 (#1), Max V=12221 @ blk 4 (#5), Blocks=14)
+        hv_ecu.kwp_locals.insert(
+            0x92,
+            vec![0x2F, 0x85, 0, 0x2F, 0xBD, 4, 14, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        // 0x21 0x95: 14 HV battery block internal resistances R01..R14 (mOhm: 21..24 mOhm healthy!)
+        hv_ecu.kwp_locals.insert(
+            0x95,
+            vec![21, 22, 22, 23, 21, 22, 23, 24, 22, 21, 22, 23, 22, 21],
+        );
+        // 0x21 0x98: Pack current (u16/100 - 327.68 -> 0x7F06 = -2.50 A), discharge limit (d[2]/2 - 64 -> 182 = 27.0 kW),
+        //            charge limit (d[3]/2 - 64 -> 178 = 25.0 kW), delta-SOC (2-way verified: priuscan MIT + OBDb)
+        hv_ecu
+            .kwp_locals
+            .insert(0x98, vec![0x7F, 0x06, 182, 178, 1]);
+        // 0x21 0x9B: ECU control mode + cooling fan mode
+        hv_ecu.kwp_locals.insert(0x9B, vec![0x02, 0x03]);
+        // 0x21 0xC3: MG2 RPM (0), MG2 torque (0), Regen torque (0)
+        hv_ecu
+            .kwp_locals
+            .insert(0xC3, vec![0x3F, 0xFF, 0x7F, 0xFF, 0, 0]);
+        // 0x21 0xE1: Current & history DTC counts
+        hv_ecu.kwp_locals.insert(0xE1, vec![0x00, 0x00]);
+    }
+    if let Some(ecm_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "ECM") {
+        // Real Toyota ECM does NOT answer 0x21 0x81 with ASCII VIN (prevents collision with HV_ECU 0x21 0x81 on 0x7DF!)
+        ecm_ecu.kwp_vin_fallback = false;
+        // Verified against priuscan (MIT): 0x21 0x3C injector ml/us, 0x21 0x49 actual engine torque
+        ecm_ecu
+            .kwp_locals
+            .insert(0x3C, vec![0x00, 0x80, 0x09, 0xC4]);
+        ecm_ecu
+            .kwp_locals
+            .insert(0x49, vec![0x00, 0x00, 0x00, 0x80, 0x20]);
+    }
+    if let Some(bat_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "HV_BAT") {
+        // 0x21 0xCE: HV Battery SOC (62.5% -> 125 / 2), pack current, block 1-2 V
+        bat_ecu
+            .kwp_locals
+            .insert(0xCE, vec![125, 0x7F, 0x06, 0x2F, 0x85, 0x2F, 0x93]);
+        // 0x21 0xCF: Intake temp, fan V (6.5V -> 65), aux 12V (14.1V -> 141), charge limit (25 kW)
+        bat_ecu
+            .kwp_locals
+            .insert(0xCF, vec![0x4A, 0x7E, 65, 141, 25]);
+        // 0x21 0xD0: HV battery block count (14) + low/inhibit/high timers
+        bat_ecu.kwp_locals.insert(0xD0, vec![14, 0, 0, 0, 0, 0, 0]);
+    }
+    if let Some(hvac_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "HVAC") {
+        // Verified against priuscan (MIT): cabin 22.0C, ambient 19.7C, solar, setpoint 21.0C, blower, compressor 1200 rpm, evap 7.05C, pressure
+        hvac_ecu.kwp_locals.insert(0x21, vec![114]);
+        hvac_ecu.kwp_locals.insert(0x22, vec![123]);
+        hvac_ecu.kwp_locals.insert(0x24, vec![40]);
+        hvac_ecu.kwp_locals.insert(0x29, vec![60]);
+        hvac_ecu.kwp_locals.insert(0x3C, vec![80]);
+        hvac_ecu
+            .kwp_locals
+            .insert(0x49, 1200u16.to_be_bytes().to_vec());
+        hvac_ecu.kwp_locals.insert(0x4B, vec![105]);
+        hvac_ecu.kwp_locals.insert(0x53, vec![90]);
+    }
+    if let Some(abs_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "ABS") {
+        // 3-way verified (priuscan MIT + OBDb Toyota-Prius-v + Car Scanner):
+        abs_ecu.kwp_locals.insert(0x03, vec![0, 0, 0, 0]); // 4-corner wheel speeds
+        abs_ecu.kwp_locals.insert(0x05, vec![0x80, 0x80]); // Deceleration sensors 1 & 2 (~0 m/s^2)
+        abs_ecu.kwp_locals.insert(0x06, vec![0x80, 0x80]); // Yaw rate sensors 1 & 2 (0 deg/s)
+        abs_ecu.kwp_locals.insert(0x07, vec![51]); // Brake MC / wheel cylinder pressure (1.00 V)
+        abs_ecu.kwp_locals.insert(0x1D, vec![0x00]); // Reservoir warning / main idle switches
+        abs_ecu.kwp_locals.insert(0x1F, vec![0x00]); // Stop light / parking brake switches
+        abs_ecu.kwp_locals.insert(0x21, vec![0x00]); // Vehicle speed (0 km/h)
+        abs_ecu.kwp_locals.insert(0x3C, vec![0x00]); // Stop light relay
+        abs_ecu.kwp_locals.insert(0x3D, vec![0x00]); // ABS/Brake/Slip/Buzzer/ECB warning flags
+        abs_ecu
+            .kwp_locals
+            .insert(0x47, vec![0x80, 0x80, 0x80, 0x80, 0x80]); // G-sensor + yaw + steer
+    }
+    veh
+}
+
+/// 2019 Nissan Leaf ZE1 (40 kWh Li-Ion) — full 15-ECU EV architecture with OVMS-3 (MIT) &
+/// LeafSpy Pro byte-accurate LBC (`0x79B->0x7BB`) and VCM/Charger (`0x797->0x79A`) telemetry.
+fn build_nissan() -> VehicleEmulator {
+    let vin = "SJNFAAZE1U0000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "Nissan Leaf ZE1 VCM / OBD Gateway",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0420", 0x00, 0x08)],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(720, 88, 0, 14150);
+    ecm.mode01_pids.insert(0x5B, vec![195]); // HV Battery remaining ~76.5%
+
+    let mut lbc = std_ecu(
+        "LBC",
+        "Lithium-Ion Battery Controller (40kWh ZE1)",
+        "hybrid",
+        hs,
+        0x79B,
+        0x7BB,
+        vin,
+        vec![],
+    );
+    lbc.uds_dids.insert(0x1201, vec![0x22, 0xF1]); // SOH 89.45%
+    // Extended LBC UDS 0x22 DIDs polled by LeafSpy Lite/Pro (temperatures/voltages/status)
+    for (did, val) in [
+        (0x1110u16, vec![0x00, 0x00]),
+        (0x1111, vec![0x00, 0x00]),
+        (0x1112, vec![0x00, 0x00]),
+        (0x1121, vec![0x00, 0x00]),
+        (0x1122, vec![0x00, 0x00]),
+        (0x1123, vec![0x00, 0x00]),
+        (0x1124, vec![0x00, 0x00]),
+        (0x1131, vec![0x00, 0x00]),
+        (0x1142, vec![0x00, 0x00]),
+    ] {
+        lbc.uds_dids.insert(did, val);
+    }
+
+    let mut charger = std_ecu(
+        "CHARGER",
+        "VCM / On-Board Charger Hub (ZE1)",
+        "hybrid",
+        hs,
+        0x797,
+        0x79A,
+        vin,
+        vec![],
+    );
+    // Exact OVMS-3 (MIT) + real 2019 ZE1 capture VCM/Charger UDS 0x22 DIDs
+    charger.uds_dids.insert(0x1103, vec![178]); // 12V battery voltage: 178 / 12.5 = 14.24 V
+    charger.uds_dids.insert(0x1146, vec![0x00, 0x00]); // Motor power: 0 W
+    charger.uds_dids.insert(0x114E, vec![0x02]); // Charge status
+    charger.uds_dids.insert(0x1151, vec![2]); // A/C + PTC power: 2 * 250 = 500 W
+    charger.uds_dids.insert(0x1152, vec![1]); // Aux equipment power: 1 * 100 = 100 W
+    charger.uds_dids.insert(0x1156, vec![0x01]); // Gear: Park (1)
+    charger.uds_dids.insert(0x115D, vec![0x8F]); // VCM status byte
+    charger
+        .uds_dids
+        .insert(0x1203, 42u16.to_be_bytes().to_vec()); // Quick Charges (CHAdeMO): 42
+    charger
+        .uds_dids
+        .insert(0x1205, 892u16.to_be_bytes().to_vec()); // L1/L2 AC Charges: 892
+    charger.uds_dids.insert(0x1234, vec![0x02]); // Charger status
+    charger.uds_dids.insert(0x1236, vec![0x00, 0x3D]); // Charger temp
+    charger.uds_dids.insert(0x1255, vec![0x00, 0x00]); // EVSE current
+    charger.uds_dids.insert(0x125C, vec![0x00, 0x00]); // VCM extended status (polled by LeafSpy Pro)
+    charger.uds_dids.insert(0x1261, vec![0x00]); // A/C est power
+    charger.uds_dids.insert(0x1262, vec![0x00]); // PTC est power
+    charger.uds_dids.insert(0x1304, vec![0x80, 0xFE]); // Power switch ON
+    charger.uds_dids.insert(0x132A, vec![0x00, 0x60]); // VCM telemetry
+    charger
+        .uds_dids
+        .insert(0x1183, (-384i16).to_be_bytes().to_vec()); // 12V battery current: -1.50 A (-384/256)
+
+    let mut inverter = std_ecu(
+        "INVERTER",
+        "EM57 Traction Motor Inverter",
+        "hybrid",
+        hs,
+        0x784,
+        0x78C,
+        vin,
+        vec![],
+    );
+    inverter.uds_dids.insert(0x1121, vec![0x4C]); // Inverter temp (36 C)
+    inverter.uds_dids.insert(0x1125, vec![0x48]); // Motor stator temp (32 C)
+    inverter.uds_dids.insert(0x1131, vec![0x4A]); // IGBT temp (34 C)
+    inverter.uds_dids.insert(0x1225, vec![0x00, 0x00]); // Motor RPM / torque
+
+    let mut abs = std_ecu(
+        "ABS",
+        "ABS / VDC / Regenerative Brake Actuator",
+        "chassis",
+        hs,
+        0x740,
+        0x760,
+        vin,
+        vec![],
+    );
+    abs.uds_dids.insert(0x1208, 0u16.to_be_bytes().to_vec()); // Steering angle 0.0 deg
+    abs.uds_dids.insert(0x1209, 0u16.to_be_bytes().to_vec()); // Brake MC pressure
+
+    let mut meter = std_ecu(
+        "METER",
+        "Combination Meter (ZE1 Dash)",
+        "body",
+        hs,
+        0x743,
+        0x763,
+        vin,
+        vec![],
+    );
+    meter.uds_dids.insert(0x0E01, vec![0x00, 0xFC, 0x58]); // Odometer: 64,600 km
+    meter.uds_dids.insert(0x0E25, vec![145]); // TPMS FR: 249.9 kPa (~2.50 bar)
+    meter.uds_dids.insert(0x0E26, vec![144]); // TPMS FL: 248.2 kPa (~2.48 bar)
+    meter.uds_dids.insert(0x0E27, vec![146]); // TPMS RR: 251.7 kPa (~2.52 bar)
+    meter.uds_dids.insert(0x0E28, vec![145]); // TPMS RL: 249.9 kPa (~2.50 bar)
+    meter.uds_dids.insert(0xF012, vec![0x01, 0x00]); // Meter display config
+    let mut soc_dash = vec![0u8; 15];
+    soc_dash[14] = 77; // Dash SOC 77% (at bit offset 112 = byte 14)
+    meter.uds_dids.insert(0x0E2D, soc_dash);
+
+    let mut tcu = std_ecu(
+        "TCU",
+        "Telematics Control Unit / TPMS Hub",
+        "infotainment",
+        hs,
+        0x758,
+        0x778,
+        vin,
+        vec![],
+    );
+    tcu.uds_dids.insert(0x0201, vec![144]); // FL 36.0 psi (144 / 4)
+    tcu.uds_dids.insert(0x0202, vec![145]); // FR 36.25 psi
+    tcu.uds_dids.insert(0x0203, vec![146]); // RR 36.5 psi
+    tcu.uds_dids.insert(0x0204, vec![145]); // RL 36.25 psi
+
+    let mut radar = std_ecu(
+        "RADAR",
+        "ProPILOT Front Radar",
+        "adas",
+        hs,
+        0x723,
+        0x735,
+        vin,
+        vec![],
+    );
+    radar.uds_dids.insert(0x0101, 0u16.to_be_bytes().to_vec()); // Yaw rate 0.0 deg/s
+    radar
+        .uds_dids
+        .insert(0x0107, 1200u16.to_be_bytes().to_vec()); // Radar distance 120.0 m
+    radar.uds_dids.insert(0x0110, 0u16.to_be_bytes().to_vec()); // Steering angle 0.0 deg
+
+    let ecus = vec![
+        ecm,
+        std_ecu(
+            "TCM",
+            "Reduction Gear / Shift-by-Wire Controller",
+            "powertrain",
+            hs,
+            0x7E1,
+            0x7E9,
+            vin,
+            vec![],
+        ),
+        lbc,
+        charger,
+        inverter,
+        abs,
+        std_ecu(
+            "BCM",
+            "Body Control Module",
+            "body",
+            hs,
+            0x745,
+            0x765,
+            vin,
+            vec![],
+        ),
+        meter,
+        std_ecu(
+            "HVAC",
+            "Heat Pump Climate Control Module",
+            "hvac",
+            hs,
+            0x744,
+            0x764,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "MULTI_AV",
+            "Multi AV / Infotainment Head Unit",
+            "infotainment",
+            hs,
+            0x747,
+            0x767,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "VSP",
+            "Vehicle Sound for Pedestrians (ZE1)",
+            "body",
+            hs,
+            0x73F,
+            0x761,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "VSP_ALT",
+            "VSP Secondary / Acoustic Module",
+            "body",
+            hs,
+            0x749,
+            0x769,
+            vin,
+            vec![],
+        ),
+        tcu,
+        // Real-car EPS & ADAS ECUs verified against commaai/opendbc (MIT)
+        std_ecu(
+            "EPS",
+            "Electric Power Steering ECU",
+            "chassis",
+            hs,
+            0x742,
+            0x762,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ADAS_CAM",
+            "ProPILOT Forward Camera",
+            "adas",
+            hs,
+            0x707,
+            0x727,
+            vin,
+            vec![],
+        ),
+        radar,
+        // Additional real 2019 Leaf ZE1 ECUs verified against leaf_can_bus_messages & 2019_ZE1 LeafSpy capture
+        std_ecu(
+            "EPKB",
+            "Electric Parking Brake Control Unit",
+            "chassis",
+            hs,
+            0x70C,
+            0x700,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BRAKE",
+            "Electric Driven Intelligent Brake",
+            "chassis",
+            hs,
+            0x70E,
+            0x70F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SONAR",
+            "Parking Sonar / Clearance Sensor",
+            "adas",
+            hs,
+            0x73D,
+            0x73E,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "TCU_NAV",
+            "Telematics Control Unit (EV Connect)",
+            "infotainment",
+            hs,
+            0x746,
+            0x783,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPDM",
+            "Intelligent Power Distribution Module E/R",
+            "electrical",
+            hs,
+            0x74D,
+            0x76D,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BSM_L",
+            "Blind Spot Warning Radar Left",
+            "adas",
+            hs,
+            0x74E,
+            0x76E,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS",
+            "Airbag SRS Diagnostic Sensor Unit",
+            "safety",
+            hs,
+            0x752,
+            0x772,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ICC",
+            "Intelligent Cruise Control / ADAS",
+            "adas",
+            hs,
+            0x755,
+            0x775,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BSM_R",
+            "Blind Spot Warning Radar Right",
+            "adas",
+            hs,
+            0x75D,
+            0x77D,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "OBC",
+            "On-Board AC Charger Controller",
+            "hybrid",
+            hs,
+            0x792,
+            0x793,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "PDM",
+            "Power Delivery Module",
+            "hybrid",
+            hs,
+            0x796,
+            0x7B6,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SHIFT",
+            "Electric Shift Control Module",
+            "powertrain",
+            hs,
+            0x79D,
+            0x7BD,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "AVM",
+            "Around View Monitor Camera ECU",
+            "adas",
+            hs,
+            0x7B7,
+            0x7BF,
+            vin,
+            vec![],
+        ),
+    ];
+    let mut veh = VehicleEmulator::new(
+        Brand::Nissan,
+        "Nissan Leaf ZE1 (40kWh e-Pedal / ProPILOT)",
+        2019,
+        vin,
+        hs,
+        ecus,
+    );
+
+    // Seed exact OVMS-3 (MIT) & real 2019 ZE1 capture KWP 0x21 LBC/HVAC telemetry blocks directly on ZE1 ECUs
+    if let Some(lbc_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "LBC") {
+        // 0x21 0x01: 51-byte ZE1 pack block (verified byte-for-byte against real 2019 ZE1 capture:
+        //   [18..20] = Pack V (377.20V), [20..22] = 12V aux (12.90V), [28..30] = Hx (91.50%),
+        //   [30..34] = u32 BE TrueSOC * 10000 (76.50%), [34..38] = u32 BE Capacity Ah * 10000 (104.20Ah))
+        let mut p01 = alloc::vec![0u8; 51];
+        p01[18] = 0x93;
+        p01[19] = 0x58; // Pack voltage ~377.20 V
+        p01[20] = 0x32;
+        p01[21] = 0x64; // 12V aux ~12.900 V
+        p01[28] = 0x23;
+        p01[29] = 0xBE; // Hx = 91.50%
+        let soc_u32: u32 = 765_000; // 76.5000%
+        p01[30..34].copy_from_slice(&soc_u32.to_be_bytes());
+        let ah_u32: u32 = 1_042_000; // 104.2000 Ah
+        p01[34..38].copy_from_slice(&ah_u32.to_be_bytes());
+        lbc_ecu.kwp_locals.insert(0x01, p01);
+
+        // 0x21 0x02: 196-byte 96-cell voltage array (96 * u16 mV + pack_v/100 + bus_v/100)
+        let mut p02 = alloc::vec![0u8; 196];
+        let mut sum_mv: u32 = 0;
+        for c in 0..96usize {
+            let mv: u16 = 3922 + ((c * 7) % 15) as u16; // 3922..3936 mV (14 mV delta)
+            sum_mv += mv as u32;
+            p02[c * 2] = (mv >> 8) as u8;
+            p02[c * 2 + 1] = (mv & 0xFF) as u8;
+        }
+        let pack_v_centi = (sum_mv / 10) as u16;
+        p02[192] = (pack_v_centi >> 8) as u8;
+        p02[193] = (pack_v_centi & 0xFF) as u8;
+        p02[194] = (pack_v_centi >> 8) as u8;
+        p02[195] = (pack_v_centi & 0xFF) as u8;
+        lbc_ecu.kwp_locals.insert(0x02, p02);
+
+        // 0x21 0x03: LBC cell voltage min/max stats (cross-validated: wican-fw leaf-ze1 + Car Scanner)
+        let mut p03 = alloc::vec![0u8; 24];
+        p03[15] = 0x0F;
+        p03[16] = 0x0F;
+        p03[17] = 0x60; // Vmax = 3936 mV (matches 21 02 array)
+        p03[18] = 0x0F;
+        p03[19] = 0x52; // Vmin = 3922 mV (matches 21 02 array)
+        lbc_ecu.kwp_locals.insert(0x03, p03);
+
+        // 0x21 0x04: 29-byte ZE1 pack temperatures (4 thermistors: 19C, 20C, unused, 19C)
+        let mut p04 = alloc::vec![0xFFu8; 29];
+        p04[0] = 0x02;
+        p04[1] = 0x0D;
+        p04[2] = 19;
+        p04[3] = 0x02;
+        p04[4] = 0x03;
+        p04[5] = 20;
+        p04[6] = 0xFF;
+        p04[7] = 0xFF;
+        p04[8] = 0xFF;
+        p04[9] = 0x02;
+        p04[10] = 0x0B;
+        p04[11] = 19;
+        p04[12] = 19;
+        lbc_ecu.kwp_locals.insert(0x04, p04);
+
+        // 0x21 0x06: 24-byte cell balancing shunt states (2 bits/cell * 96 cells, verified against 2019 ZE1 capture)
+        lbc_ecu.kwp_locals.insert(0x06, alloc::vec![0u8; 24]);
+
+        // 0x21 0x61: 329-byte ZE1 SOH block (SOH = [2..4] / 100.0 -> 8945 = 89.45%)
+        let mut p61 = alloc::vec![0u8; 329];
+        p61[2] = (8945u16 >> 8) as u8;
+        p61[3] = (8945u16 & 0xFF) as u8;
+        lbc_ecu.kwp_locals.insert(0x61, p61);
+        lbc_ecu.kwp_locals.insert(0x62, alloc::vec![0u8; 16]);
+        lbc_ecu.kwp_locals.insert(0x90, vin.as_bytes().to_vec());
+    }
+    if let Some(inv_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "INVERTER") {
+        inv_ecu.kwp_locals.insert(0x01, alloc::vec![0u8; 12]);
+        inv_ecu.kwp_locals.insert(0x03, alloc::vec![0u8; 12]);
+        inv_ecu.kwp_locals.insert(0x04, alloc::vec![0u8; 12]);
+    }
+    if let Some(bcm_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "BCM") {
+        bcm_ecu.kwp_locals.insert(
+            0x10,
+            vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        );
+        bcm_ecu
+            .kwp_locals
+            .insert(0x1F, vec![0x00, 0x00, 0x00, 0x00]);
+    }
+    if let Some(tcu_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "TCU") {
+        tcu_ecu.kwp_locals.insert(
+            0x10,
+            vec![
+                0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x55, 0x00, 0xC5, 0xC5, 0xC5, 0xC5,
+            ],
+        );
+    }
+    if let Some(av_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "MULTI_AV") {
+        av_ecu.kwp_locals.insert(0x00, vec![0xA0, 0x00, 0x7F, 0xFE]);
+    }
+    if let Some(vsp_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "VSP") {
+        // Real 2019 ZE1 VSP (0x73F->0x761) KWP 0x21 0x05 active sound profile block
+        vsp_ecu.kwp_locals.insert(
+            0x05,
+            vec![
+                0x40, 0x00, 0x80, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00,
+            ],
+        );
+    }
+    if let Some(tcu_nav) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "TCU_NAV") {
+        tcu_nav.kwp_locals.insert(0x04, vec![0x01]);
+    }
+    // Seed Nissan ECU part/SW version IDs queried by LeafSpy Pro (0x21 0x83, 0x21 0x84, 0x22 0xF1A1) on all ZE1 ECUs
+    for ecu in &mut veh.ecus {
+        ecu.kwp_locals
+            .insert(0x83, b"5SA2A0000000000000000000".to_vec());
+        ecu.kwp_locals.insert(0x84, b"5SA2A-ZE1-SW01".to_vec());
+        ecu.dids.insert(0xF1A1, b"476005SA2A".to_vec());
+    }
+    if let Some(chg_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "CHARGER") {
+        let mut vin_kwp = vin.as_bytes().to_vec();
+        vin_kwp.extend_from_slice(&[0x00, 0x00]);
+        chg_ecu.kwp_locals.insert(0x81, vin_kwp); // OVMS-3 MIT: 0x797 21 81 -> 17B VIN + 00 00
+    }
+    if let Some(hvac_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "HVAC") {
+        // Ambient 18C (58-40), Cabin 21C (61-40), Evaporator 7C (47-40)
+        hvac_ecu.kwp_locals.insert(0x10, vec![58, 61, 47]);
+    }
+    veh
+}
+
+/// Honda / Acura — uses 29-bit extended ISO 15765-4 CAN addressing.
+fn build_honda_ext29() -> VehicleEmulator {
+    let vin = "JHMCR2F80GC000001";
+    let ext = LinkConfig::EXT_CAN_500K;
+    let mut ecm = ext_ecu(
+        "ECM",
+        "Honda PGM-FI Engine ECU",
+        "powertrain",
+        ext,
+        0x18DA_10F1,
+        0x18DA_F110,
+        vin,
+        vec![],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(710, 89, 0, 14200);
+    let ecus = vec![
+        ecm,
+        ext_ecu(
+            "TCM",
+            "Transmission Control Module",
+            "powertrain",
+            ext,
+            0x18DA_18F1,
+            0x18DA_F118,
+            vin,
+            vec![],
+        ),
+        ext_ecu(
+            "VSA",
+            "Vehicle Stability Assist / ABS",
+            "chassis",
+            ext,
+            0x18DA_28F1,
+            0x18DA_F128,
+            vin,
+            vec![],
+        ),
+        ext_ecu(
+            "SRS",
+            "Supplemental Restraint System",
+            "safety",
+            ext,
+            0x18DA_58F1,
+            0x18DA_F158,
+            vin,
+            vec![],
+        ),
+        ext_ecu(
+            "MICU",
+            "Multiplex Integrated Control Unit",
+            "body",
+            ext,
+            0x18DA_40F1,
+            0x18DA_F140,
+            vin,
+            vec![],
+        ),
+        // Real-car Honda 29-bit EPS, SRS & EBB ECUs verified against commaai/opendbc (MIT)
+        ext_ecu(
+            "EPS",
+            "Electric Power Steering (29-bit)",
+            "chassis",
+            ext,
+            0x18DA_30F1,
+            0x18DA_F130,
+            vin,
+            vec![],
+        ),
+        ext_ecu(
+            "SRS_B",
+            "Supplemental Restraint Secondary",
+            "safety",
+            ext,
+            0x18DA_53F1,
+            0x18DA_F153,
+            vin,
+            vec![],
+        ),
+        ext_ecu(
+            "EBB",
+            "Electric Brake Booster",
+            "chassis",
+            ext,
+            0x18DA_2BF1,
+            0x18DA_F12B,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(
+        Brand::Honda,
+        "Honda Accord / Civic (29-bit CAN)",
+        2017,
+        vin,
+        ext,
+        ecus,
+    )
+}
+
+fn build_vag() -> VehicleEmulator {
+    let vin = "WVWZZZAUZHW000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "01-ECM",
+        "J623 Engine Electronics",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(780, 90, 0, 14200);
+    let ecus = vec![
+        ecm,
+        std_ecu(
+            "02-TCM",
+            "J743 DSG Transmission",
+            "powertrain",
+            hs,
+            0x7E1,
+            0x7E9,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "03-ABS",
+            "J104 ABS Brakes / ESC",
+            "chassis",
+            hs,
+            0x713,
+            0x77D,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "09-BCM",
+            "J519 Central Electrics",
+            "body",
+            hs,
+            0x70E,
+            0x778,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "15-SRS",
+            "J234 Airbag Control Module",
+            "safety",
+            hs,
+            0x715,
+            0x77F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "17-IPC",
+            "J285 Instrument Cluster",
+            "body",
+            hs,
+            0x714,
+            0x77E,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "19-GW",
+            "J533 CAN Gateway",
+            "gateway",
+            hs,
+            0x710,
+            0x77A,
+            vin,
+            vec![],
+        ),
+        // Real-car MQB EPS & ACC Radar verified against commaai/opendbc (MIT)
+        std_ecu(
+            "44-EPS",
+            "J500 Steering Assistance",
+            "chassis",
+            hs,
+            0x712,
+            0x77C,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "13-ACC",
+            "J428 Adaptive Cruise Radar",
+            "adas",
+            hs,
+            0x757,
+            0x7C1,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Vag, "VW Golf VII / MQB", 2017, vin, hs, ecus)
+}
+
+fn build_bmw() -> VehicleEmulator {
+    let vin = "WBA3A5C50DF000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut dme = std_ecu(
+        "DME",
+        "Digital Motor Electronics",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![],
+    );
+    dme.responds_to_obd_functional = true;
+    dme.mode01_pids = default_engine_pids(680, 95, 0, 14400);
+    let mut dsc = std_ecu(
+        "DSC",
+        "Dynamic Stability Control / ZGW Gateway",
+        "chassis",
+        hs,
+        0x6F1,
+        0x629,
+        vin,
+        vec![],
+    );
+    dsc.uds_dids.insert(0x1010, vin.as_bytes().to_vec());
+    let ecus = vec![
+        dme,
+        std_ecu(
+            "EGS",
+            "Electronic Transmission Control",
+            "powertrain",
+            hs,
+            0x7E1,
+            0x7E9,
+            vin,
+            vec![],
+        ),
+        dsc,
+        std_ecu(
+            "FEM",
+            "Front Electronic Module",
+            "body",
+            hs,
+            0x6F2,
+            0x640,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "KOMBI",
+            "Instrument Cluster",
+            "body",
+            hs,
+            0x6F3,
+            0x660,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ACSM",
+            "Advanced Crash Safety Module",
+            "safety",
+            hs,
+            0x6F4,
+            0x601,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Bmw, "BMW F30 328i", 2014, vin, hs, ecus)
+}
+
+fn build_mercedes(brand: Brand, model: &str, vin: &str) -> VehicleEmulator {
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut me = std_ecu(
+        "ME",
+        "Motor Electronics (ME9.7/MED17)",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![],
+    );
+    me.responds_to_obd_functional = true;
+    me.mode01_pids = default_engine_pids(670, 91, 0, 14250);
+    let ecus = vec![
+        me,
+        std_ecu(
+            "VGS",
+            "7G-Tronic Transmission",
+            "powertrain",
+            hs,
+            0x7E1,
+            0x7E9,
+            vin,
+            vec![],
+        ),
+        // Authentic Mercedes-Benz Central Gateway (CGW): TX 0x602 -> RX 0x480
+        std_ecu(
+            "CGW",
+            "Central Gateway Control Unit (ZGW/CGW)",
+            "gateway",
+            hs,
+            0x602,
+            0x480,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ESP",
+            "Electronic Stability Program",
+            "chassis",
+            hs,
+            0x720,
+            0x728,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "EZS",
+            "Electronic Ignition Switch",
+            "security",
+            hs,
+            0x721,
+            0x729,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SAM_F",
+            "Front Signal Acquisition Module",
+            "body",
+            hs,
+            0x722,
+            0x72A,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "KI",
+            "Instrument Cluster",
+            "body",
+            hs,
+            0x723,
+            0x72B,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(brand, model, 2015, vin, hs, ecus)
+}
+
+fn build_ford() -> VehicleEmulator {
+    let vin = "1FA6P8CF0H5000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let ms = LinkConfig::MS_CAN_125K;
+    let mut pcm = std_ecu(
+        "PCM",
+        "Powertrain Control Module",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![],
+    );
+    pcm.responds_to_obd_functional = true;
+    pcm.mode01_pids = default_engine_pids(700, 90, 0, 14200);
+    let ecus = vec![
+        pcm,
+        std_ecu(
+            "ABS",
+            "Anti-Lock Brake System",
+            "chassis",
+            hs,
+            0x760,
+            0x768,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BCM",
+            "Body Control Module",
+            "body",
+            hs,
+            0x726,
+            0x72E,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPC",
+            "Instrument Panel Cluster",
+            "body",
+            hs,
+            0x720,
+            0x728,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "APIM",
+            "Accessory Protocol Interface Module (SYNC)",
+            "infotainment",
+            ms,
+            0x7D0,
+            0x7D8,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "HVAC",
+            "Climate Control Module",
+            "hvac",
+            ms,
+            0x733,
+            0x73B,
+            vin,
+            vec![],
+        ),
+        // Real-car Ford EPS, IPMA & CCM verified against commaai/opendbc (MIT)
+        std_ecu(
+            "EPS",
+            "Power Steering Control Module (PSCM)",
+            "chassis",
+            hs,
+            0x730,
+            0x738,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPMA",
+            "Image Processing Module A (Forward Camera)",
+            "adas",
+            hs,
+            0x706,
+            0x70E,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "CCM",
+            "Cruise Control Module (Forward Radar)",
+            "adas",
+            hs,
+            0x764,
+            0x76C,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(
+        Brand::Ford,
+        "Ford F-150 / Mustang (HS+MS CAN)",
+        2017,
+        vin,
+        hs,
+        ecus,
+    )
+}
+
+fn build_volvo() -> VehicleEmulator {
+    let vin = "YV1BZ8256D1000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let ms = LinkConfig::MS_CAN_125K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "Engine Control Module",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(720, 89, 0, 14150);
+    let mut cem = std_ecu(
+        "CEM",
+        "Central Electronic Module",
+        "body",
+        hs,
+        0x726,
+        0x72E,
+        vin,
+        vec![],
+    );
+    // Volvo P3 CEM DID 0xF1A2 (HW/config ID), 0xF114 (11-byte header + VIN), 0xDD01 (odometer km)
+    cem.uds_dids.insert(0xF1A2, b"VCC-CEM-P3-31327215".to_vec());
+    let mut f114 = vec![
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+    ];
+    f114.extend_from_slice(vin.as_bytes());
+    cem.uds_dids.insert(0xF114, f114);
+    cem.uds_dids.insert(0xDD01, vec![0x01, 0xD4, 0xC0]); // 120,000 km
+    let ecus = vec![
+        ecm,
+        std_ecu(
+            "TCM",
+            "Transmission Control Module",
+            "powertrain",
+            hs,
+            0x7E1,
+            0x7E9,
+            vin,
+            vec![],
+        ),
+        cem,
+        std_ecu(
+            "BCM",
+            "Brake Control Module",
+            "chassis",
+            hs,
+            0x760,
+            0x768,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "DEM",
+            "Differential Electronic Module (Haldex)",
+            "drivetrain",
+            hs,
+            0x793,
+            0x79B,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "DIM",
+            "Driver Information Module",
+            "body",
+            ms,
+            0x720,
+            0x728,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Volvo, "Volvo XC70 / P3", 2013, vin, hs, ecus)
+}
+
+fn build_psa() -> VehicleEmulator {
+    let vin = "VF3M45GYZKS000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "PSA Engine Control Module (MED17/DCM6.2)",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(750, 89, 0, 14200);
+    let mut tcm = std_ecu(
+        "TCM",
+        "EAT6/EAT8 Transmission Control Module",
+        "powertrain",
+        hs,
+        0x7E1,
+        0x7E9,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (750u16 * 4).to_be_bytes().to_vec());
+    let ecus = vec![
+        ecm,
+        tcm,
+        // Authentic PSA Built-in Systems Interface (BSI): TX 0x752 -> RX 0x652
+        std_ecu(
+            "BSI",
+            "Built-in Systems Interface (BSI2010)",
+            "body",
+            hs,
+            0x752,
+            0x652,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ABS",
+            "ABS / ESP Control Module",
+            "chassis",
+            hs,
+            0x760,
+            0x768,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS",
+            "Airbag Control Module",
+            "safety",
+            hs,
+            0x737,
+            0x73F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPC",
+            "Instrument Panel Cluster",
+            "body",
+            hs,
+            0x720,
+            0x728,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "HVAC",
+            "Climate Control Module",
+            "hvac",
+            hs,
+            0x733,
+            0x73B,
+            vin,
+            vec![],
+        ),
+        // Real-car PSA Forward Radar verified against commaai/opendbc (MIT)
+        std_ecu(
+            "ADAS",
+            "Forward Radar / Emergency Braking",
+            "adas",
+            hs,
+            0x6B6,
+            0x696,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Psa, "Peugeot 3008 II", 2019, vin, hs, ecus)
+}
+
+fn build_fiat() -> VehicleEmulator {
+    let vin = "ZFA3340000P000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "Fiat / FCA Engine Control Module",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(790, 90, 0, 14050);
+    let mut tcm = std_ecu(
+        "TCM",
+        "Transmission Control Module",
+        "powertrain",
+        hs,
+        0x7E1,
+        0x7E9,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (790u16 * 4).to_be_bytes().to_vec());
+    let ecus = vec![
+        ecm,
+        tcm,
+        // Authentic Fiat/FCA Body Computer Module (BCM): TX 0x620 -> RX 0x504
+        std_ecu(
+            "BCM",
+            "Body Computer Module (NBC)",
+            "body",
+            hs,
+            0x620,
+            0x504,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ABS",
+            "ABS / ESC Braking Module",
+            "chassis",
+            hs,
+            0x760,
+            0x768,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS",
+            "Occupant Restraint Controller",
+            "safety",
+            hs,
+            0x737,
+            0x73F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPC",
+            "Instrument Panel Cluster",
+            "body",
+            hs,
+            0x720,
+            0x728,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "HVAC",
+            "Climate Control Module",
+            "hvac",
+            hs,
+            0x733,
+            0x73B,
+            vin,
+            vec![],
+        ),
+        // Real-car PSA Forward Radar verified against commaai/opendbc (MIT)
+        std_ecu(
+            "ADAS",
+            "Forward Radar / Emergency Braking",
+            "adas",
+            hs,
+            0x6B6,
+            0x696,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Fiat, "Fiat 500X / Alfa Giulia", 2018, vin, hs, ecus)
+}
+
+fn build_gm() -> VehicleEmulator {
+    let vin = "1GNSKCKC0GR000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "GM Engine Control Module (E92)",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(680, 91, 0, 14100);
+    let mut tcm = std_ecu(
+        "TCM",
+        "GM 6L80 Transmission Control Module",
+        "powertrain",
+        hs,
+        0x7E2,
+        0x7EA,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (680u16 * 4).to_be_bytes().to_vec());
+    let ecus = vec![
+        ecm,
+        tcm,
+        // Authentic GM Body Control Module (BCM): TX 0x688 -> RX 0x6A8
+        std_ecu(
+            "BCM",
+            "GM Body Control Module",
+            "body",
+            hs,
+            0x688,
+            0x6A8,
+            vin,
+            vec![make_dtc("U0140", 0x00, 0x09)],
+        ),
+        std_ecu(
+            "EBCM",
+            "Electronic Brake Control Module (ABS)",
+            "chassis",
+            hs,
+            0x760,
+            0x768,
+            vin,
+            vec![make_dtc("C0035", 0x00, 0x09)],
+        ),
+        std_ecu(
+            "SDM",
+            "Sensing and Diagnostic Module (Airbag)",
+            "safety",
+            hs,
+            0x737,
+            0x73F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPC",
+            "Instrument Panel Cluster",
+            "body",
+            hs,
+            0x720,
+            0x728,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "HVAC",
+            "HVAC Control Module",
+            "hvac",
+            hs,
+            0x733,
+            0x73B,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Gm, "Chevrolet Tahoe 5.3", 2016, vin, hs, ecus)
+}
+
+fn build_opel() -> VehicleEmulator {
+    let vin = "W0VZT6EG5J1000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "Opel / Vauxhall Engine Control Module",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(780, 90, 0, 14100);
+    let mut tcm = std_ecu(
+        "TCM",
+        "Transmission Control Module",
+        "powertrain",
+        hs,
+        0x7E2,
+        0x7EA,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (780u16 * 4).to_be_bytes().to_vec());
+    let ecus = vec![
+        ecm,
+        tcm,
+        std_ecu(
+            "BCM",
+            "Opel/GM Body Control Module",
+            "body",
+            hs,
+            0x688,
+            0x6A8,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BSI",
+            "PSA-Platform Built-in Systems Interface",
+            "body",
+            hs,
+            0x752,
+            0x652,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ABS",
+            "Electronic Stability Program",
+            "chassis",
+            hs,
+            0x760,
+            0x768,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS",
+            "Airbag Control Module",
+            "safety",
+            hs,
+            0x737,
+            0x73F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPC",
+            "Instrument Cluster",
+            "body",
+            hs,
+            0x720,
+            0x728,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Opel, "Opel Insignia B", 2018, vin, hs, ecus)
+}
+
+fn build_renault() -> VehicleEmulator {
+    let vin = "VF1RFB00159000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "Renault Engine Injection ECU",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(760, 88, 0, 14150);
+    let mut tcm = std_ecu(
+        "TCM",
+        "EDC Dual-Clutch Transmission ECU",
+        "powertrain",
+        hs,
+        0x7E1,
+        0x7E9,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (760u16 * 4).to_be_bytes().to_vec());
+    // Authentic Renault/Nissan CMF alliance CAN topology (rx = tx + 0x20)
+    let ecus = vec![
+        ecm,
+        tcm,
+        std_ecu(
+            "ABS",
+            "ABS / ESC Braking ECU",
+            "chassis",
+            hs,
+            0x740,
+            0x760,
+            vin,
+            vec![make_dtc("C0040", 0x00, 0x09)],
+        ),
+        std_ecu(
+            "IPC",
+            "Instrument Panel Cluster",
+            "body",
+            hs,
+            0x743,
+            0x763,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "UCH",
+            "Body Control Module (UCH)",
+            "body",
+            hs,
+            0x745,
+            0x765,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS",
+            "Airbag / Pretensioners ECU",
+            "safety",
+            hs,
+            0x752,
+            0x772,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "UPCH",
+            "Underhood Protection & Switching Unit",
+            "electrical",
+            hs,
+            0x74D,
+            0x76D,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Renault, "Renault Megane IV", 2018, vin, hs, ecus)
+}
+
+fn build_porsche() -> VehicleEmulator {
+    let vin = "WP1AA2A21FLA00001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut dme = std_ecu(
+        "DME",
+        "Porsche Digital Motor Electronics",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)],
+    );
+    dme.responds_to_obd_functional = true;
+    dme.mode01_pids = default_engine_pids(650, 92, 0, 14300);
+    let mut pdk = std_ecu(
+        "PDK",
+        "Tiptronic / PDK Transmission Control",
+        "powertrain",
+        hs,
+        0x7E1,
+        0x7E9,
+        vin,
+        vec![],
+    );
+    pdk.responds_to_obd_functional = true;
+    pdk.mode01_pids
+        .insert(0x0C, (650u16 * 4).to_be_bytes().to_vec());
+    // Authentic Porsche MLB/VW-group CAN topology (rx = tx + 0x6A)
+    let ecus = vec![
+        dme,
+        pdk,
+        std_ecu(
+            "GW",
+            "CAN Gateway Control Module",
+            "gateway",
+            hs,
+            0x710,
+            0x77A,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "PSM",
+            "Porsche Stability Management (ABS)",
+            "chassis",
+            hs,
+            0x713,
+            0x77D,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPC",
+            "Instrument Cluster",
+            "body",
+            hs,
+            0x714,
+            0x77E,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "POSIP",
+            "Airbag / Restraint Control Unit",
+            "safety",
+            hs,
+            0x715,
+            0x77F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BCM",
+            "Front-End Electronics (BCM)",
+            "body",
+            hs,
+            0x70E,
+            0x778,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Porsche, "Porsche Cayenne 958", 2015, vin, hs, ecus)
+}
+
+fn build_hyundai() -> VehicleEmulator {
+    let vin = "KM8J33AL6KU000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "Hyundai / Kia Engine Control Module",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(720, 88, 0, 14200);
+    let mut tcm = std_ecu(
+        "TCM",
+        "Transmission Control Module",
+        "powertrain",
+        hs,
+        0x7E1,
+        0x7E9,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (720u16 * 4).to_be_bytes().to_vec());
+    let ecus = vec![
+        ecm,
+        tcm,
+        std_ecu(
+            "ABS",
+            "ABS / ESC Electronic Stability Control",
+            "chassis",
+            hs,
+            0x7D1,
+            0x7D9,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS",
+            "Airbag Control Unit (ACU)",
+            "safety",
+            hs,
+            0x7D2,
+            0x7DA,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BCM",
+            "Body Control Module / IBU",
+            "body",
+            hs,
+            0x7A0,
+            0x7A8,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "CLU",
+            "Instrument Cluster Module",
+            "body",
+            hs,
+            0x7C6,
+            0x7CE,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "HVAC",
+            "Full Automatic Temperature Control",
+            "hvac",
+            hs,
+            0x7B3,
+            0x7BB,
+            vin,
+            vec![],
+        ),
+        // Real-car Hyundai/Kia MDPS, MFC & SCC verified against commaai/opendbc (MIT)
+        std_ecu(
+            "MDPS",
+            "Motor Driven Power Steering (EPS)",
+            "chassis",
+            hs,
+            0x7D4,
+            0x7DC,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "MFC",
+            "Multi-Function Forward Camera",
+            "adas",
+            hs,
+            0x7C4,
+            0x7CC,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SCC",
+            "Smart Cruise Control Radar",
+            "adas",
+            hs,
+            0x7D0,
+            0x7D8,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(
+        Brand::Hyundai,
+        "Hyundai Ioniq / Tucson",
+        2019,
+        vin,
+        hs,
+        ecus,
+    )
+}
+
+fn build_subaru() -> VehicleEmulator {
+    let vin = "4S4BSANC0H3000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "Subaru Engine Control Module (FB25)",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)],
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(690, 90, 0, 14100);
+    let mut tcm = std_ecu(
+        "TCM",
+        "Lineartronic CVT Control Module",
+        "powertrain",
+        hs,
+        0x7E1,
+        0x7E9,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (690u16 * 4).to_be_bytes().to_vec());
+    let ecus = vec![
+        ecm,
+        tcm,
+        std_ecu(
+            "VDC",
+            "Vehicle Dynamics Control (ABS)",
+            "chassis",
+            hs,
+            0x7B0,
+            0x7B8,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS",
+            "Airbag Control Module",
+            "safety",
+            hs,
+            0x780,
+            0x788,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BIU",
+            "Body Integrated Unit",
+            "body",
+            hs,
+            0x752,
+            0x75A,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "EYESIGHT",
+            "EyeSight Stereo Camera ADAS",
+            "adas",
+            hs,
+            0x7A7,
+            0x7AF,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "EPS",
+            "Electric Power Steering Module",
+            "chassis",
+            hs,
+            0x746,
+            0x74E,
+            vin,
+            vec![],
+        ),
+        // Real-car Subaru EyeSight Gen3+ camera verified against commaai/opendbc (MIT)
+        std_ecu(
+            "ES_CAM",
+            "EyeSight Forward Camera (0x787)",
+            "adas",
+            hs,
+            0x787,
+            0x78F,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(Brand::Subaru, "Subaru Outback 2.5i", 2017, vin, hs, ecus)
+}
+
+fn build_chrysler() -> VehicleEmulator {
+    let vin = "1C4RJFBG0GC000001";
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut pcm = std_ecu(
+        "PCM",
+        "Powertrain Control Module (Pentastar 3.6)",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)],
+    );
+    pcm.responds_to_obd_functional = true;
+    pcm.mode01_pids = default_engine_pids(660, 93, 0, 14200);
+    let mut tcm = std_ecu(
+        "TCM",
+        "ZF 8HP45 Transmission Control Module",
+        "powertrain",
+        hs,
+        0x7E1,
+        0x7E9,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (660u16 * 4).to_be_bytes().to_vec());
+    let ecus = vec![
+        pcm,
+        tcm,
+        // FCA/Chrysler Body Control Module shares 0x620 -> 0x504 CAN addressing
+        std_ecu(
+            "BCM",
+            "Body Control Module (TIPM/BCM)",
+            "body",
+            hs,
+            0x620,
+            0x504,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ABS",
+            "Anti-Lock Brake Module",
+            "chassis",
+            hs,
+            0x760,
+            0x768,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ORC",
+            "Occupant Restraint Controller",
+            "safety",
+            hs,
+            0x737,
+            0x73F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPC",
+            "Instrument Panel Cluster",
+            "body",
+            hs,
+            0x720,
+            0x728,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "RFH",
+            "Radio Frequency Hub (Keyless)",
+            "security",
+            hs,
+            0x742,
+            0x74A,
+            vin,
+            vec![],
+        ),
+        // Real-car FCA/Chrysler EPS, ACC Radar & SRS verified against commaai/opendbc (MIT)
+        std_ecu(
+            "EPS",
+            "Electric Power Steering Module",
+            "chassis",
+            hs,
+            0x75A,
+            0x76A,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "ACC",
+            "Adaptive Cruise Control Radar",
+            "adas",
+            hs,
+            0x753,
+            0x75B,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS_B",
+            "Occupant Restraint Secondary (0x744)",
+            "safety",
+            hs,
+            0x744,
+            0x74C,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(
+        Brand::Chrysler,
+        "Jeep Grand Cherokee WK2",
+        2016,
+        vin,
+        hs,
+        ecus,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_standard_multi_ecu(
+    brand: Brand,
+    model: &str,
+    year: u16,
+    vin: &str,
+    rpm: u16,
+    coolant_c: i16,
+    battery_mv: u16,
+) -> VehicleEmulator {
+    let hs = LinkConfig::STANDARD_HS_CAN_500K;
+    let mut ecm = std_ecu(
+        "ECM",
+        "Engine Control Module",
+        "powertrain",
+        hs,
+        0x7E0,
+        0x7E8,
+        vin,
+        vec![make_dtc("P0171", 0x00, 0x0C)], // Confirmed + Pending Lean Bank 1
+    );
+    ecm.responds_to_obd_functional = true;
+    ecm.mode01_pids = default_engine_pids(rpm, coolant_c, 0, battery_mv);
+
+    let mut tcm = std_ecu(
+        "TCM",
+        "Transmission Control Module",
+        "powertrain",
+        hs,
+        0x7E1,
+        0x7E9,
+        vin,
+        vec![],
+    );
+    tcm.responds_to_obd_functional = true;
+    tcm.mode01_pids
+        .insert(0x0C, (rpm * 4).to_be_bytes().to_vec());
+
+    let ecus = vec![
+        ecm,
+        tcm,
+        std_ecu(
+            "ABS",
+            "Anti-lock Braking System",
+            "chassis",
+            hs,
+            0x760,
+            0x768,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SRS",
+            "Airbag / Restraint Control Module",
+            "safety",
+            hs,
+            0x737,
+            0x73F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "BCM",
+            "Body Control Module",
+            "body",
+            hs,
+            0x726,
+            0x72E,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPC",
+            "Instrument Cluster",
+            "body",
+            hs,
+            0x720,
+            0x728,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "HVAC",
+            "Climate Control Module",
+            "hvac",
+            hs,
+            0x733,
+            0x73B,
+            vin,
+            vec![],
+        ),
+    ];
+    VehicleEmulator::new(brand, model, year, vin, hs, ecus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canopy_proto::CanId;
+
+    #[test]
+    fn all_28_brands_respond_to_obd_vin_and_rpm() {
+        for &brand in Brand::ALL {
+            let mut emu = build_brand_vehicle(brand);
+            let func_id = if emu.default_link.protocol == canopy_proto::LinkProtocol::Iso15765Can29
+            {
+                CanId::OBD_FUNCTIONAL_29
+            } else {
+                CanId::OBD_FUNCTIONAL_11
+            };
+
+            let rpm_resps = emu.exchange_pdu(func_id, &[0x01, 0x0C]);
+            assert!(!rpm_resps.is_empty(), "brand {:?} returned no RPM", brand);
+            assert_eq!(rpm_resps[0].payload[0], 0x41);
+            assert_eq!(rpm_resps[0].payload[1], 0x0C);
+
+            let vin_resps = emu.exchange_pdu(func_id, &[0x09, 0x02]);
+            assert!(!vin_resps.is_empty(), "brand {:?} returned no VIN", brand);
+            assert_eq!(&vin_resps[0].payload[3..], emu.vin.as_bytes());
+        }
+    }
+
+    #[test]
+    fn jlr_lr4_has_all_32_ecus_and_real_dtcs() {
+        let mut lr4 = build_brand_vehicle(Brand::Jlr);
+        assert_eq!(lr4.ecus.len(), 34);
+        // Query BCM (0x726) UDS 0x19 0x02 0xFF -> 4 DTCs
+        let res = lr4.exchange_pdu(CanId::Standard(0x726), &[0x19, 0x02, 0xFF]);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].response_id, CanId::Standard(0x72E));
+        // Header [0x59, 0x02, 0xFF] + 4 * 4 bytes = 19 bytes
+        assert_eq!(res[0].payload.len(), 3 + 4 * 4);
+    }
+
+    #[test]
+    fn oem_verified_kwp_and_brand_ecus() {
+        // GM KWP-on-CAN 1-byte TesterPresent (0x3E -> 0x7E) & ReadEcuId VIN (0x1A 0x90)
+        let mut gm = build_brand_vehicle(Brand::Gm);
+        let tp = gm.exchange_pdu(CanId::Standard(0x7E0), &[0x3E]);
+        assert_eq!(tp[0].payload, vec![0x7E]);
+        let kwp_vin = gm.exchange_pdu(CanId::Standard(0x7E0), &[0x1A, 0x90]);
+        assert_eq!(&kwp_vin[0].payload[..2], &[0x5A, 0x90]);
+        assert_eq!(&kwp_vin[0].payload[2..], gm.vin.as_bytes());
+
+        // Nissan KWP-on-CAN session 0xC0 + ReadDataByLocalId 0x21 0x81
+        let mut nissan = build_brand_vehicle(Brand::Nissan);
+        assert_eq!(
+            nissan.exchange_pdu(CanId::Standard(0x7E0), &[0x10, 0xC0])[0].payload,
+            vec![0x50, 0xC0]
+        );
+        let n_vin = nissan.exchange_pdu(CanId::Standard(0x7E0), &[0x21, 0x81]);
+        assert_eq!(&n_vin[0].payload[2..], nissan.vin.as_bytes());
+
+        // PSA BSI 0x752 -> 0x652, Fiat BCM 0x620 -> 0x504, Volvo CEM 0x726 DID 0xF114
+        let mut psa = build_brand_vehicle(Brand::Psa);
+        let bsi = psa.exchange_pdu(CanId::Standard(0x752), &[0x22, 0xF1, 0x90]);
+        assert_eq!(bsi[0].response_id, CanId::Standard(0x652));
+        assert_eq!(&bsi[0].payload[3..], psa.vin.as_bytes());
+
+        let mut fiat = build_brand_vehicle(Brand::Fiat);
+        let bcm = fiat.exchange_pdu(CanId::Standard(0x620), &[0x22, 0xF1, 0x90]);
+        assert_eq!(bcm[0].response_id, CanId::Standard(0x504));
+        assert_eq!(&bcm[0].payload[3..], fiat.vin.as_bytes());
+
+        let mut volvo = build_brand_vehicle(Brand::Volvo);
+        let cem = volvo.exchange_pdu(CanId::Standard(0x726), &[0x22, 0xF1, 0x14]);
+        assert_eq!(&cem[0].payload[14..31], volvo.vin.as_bytes());
+        // OBD-over-UDS live DIDs + KWP 0x18 ReadDTCByStatus + Benz CGW + Toyota GW + PSA KWP 21 B0
+        let rpm_did = volvo.exchange_pdu(CanId::Standard(0x7E0), &[0x22, 0xF4, 0x0C]);
+        assert_eq!(&rpm_did[0].payload[..3], &[0x62, 0xF4, 0x0C]);
+        let kwp_dtc = gm.exchange_pdu(CanId::Standard(0x7E0), &[0x18, 0x00, 0xFF, 0x00]);
+        assert_eq!(&kwp_dtc[0].payload[..2], &[0x58, 0x01]);
+        let psa_kwp = psa.exchange_pdu(CanId::Standard(0x752), &[0x21, 0xB0]);
+        assert_eq!(&psa_kwp[0].payload[2..], psa.vin.as_bytes());
+        let mut benz = build_brand_vehicle(Brand::MercedesBenz);
+        let cgw = benz.exchange_pdu(CanId::Standard(0x602), &[0x22, 0xF1, 0x90]);
+        assert_eq!(cgw[0].response_id, CanId::Standard(0x480));
+        assert_eq!(&cgw[0].payload[3..], benz.vin.as_bytes());
+        let mut toyota = build_brand_vehicle(Brand::Toyota);
+        let tgw = toyota.exchange_pdu(CanId::Standard(0x700), &[0x09, 0x02]);
+        assert_eq!(tgw[0].response_id, CanId::Standard(0x708));
+        assert_eq!(&tgw[0].payload[3..], toyota.vin.as_bytes());
+    }
+
+    #[test]
+    fn full_uds_flash_ddid_memory_ccf_dtc_setting_and_physics() {
+        let mut lr4 = build_brand_vehicle(Brand::Jlr);
+        let ecm = CanId::Standard(0x7E0);
+
+        // 1. 256-byte multi-frame CCF (`0xDE02`) read + NRC 0x33 lock + unlock + write + readback
+        let ccf0 = lr4.exchange_pdu(ecm, &[0x22, 0xDE, 0x02]);
+        assert_eq!(ccf0[0].payload.len(), 3 + 256);
+        let mut new_ccf = ccf0[0].payload[3..].to_vec();
+        new_ccf[0] ^= 0xFF;
+        new_ccf[255] ^= 0x55;
+        let mut wr_ccf = vec![0x2E, 0xDE, 0x02];
+        wr_ccf.extend_from_slice(&new_ccf);
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &wr_ccf)[0].payload,
+            vec![0x7F, 0x2E, 0x33]
+        );
+        assert_eq!(lr4.exchange_pdu(ecm, &[0x10, 0x03])[0].payload[0], 0x50);
+        assert_eq!(lr4.exchange_pdu(ecm, &[0x27, 0x01])[0].payload[0], 0x67);
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x27, 0x02, 1, 2, 3, 4])[0].payload[0],
+            0x67
+        );
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &wr_ccf)[0].payload,
+            vec![0x6E, 0xDE, 0x02]
+        );
+        assert_eq!(
+            &lr4.exchange_pdu(ecm, &[0x22, 0xDE, 0x02])[0].payload[3..],
+            new_ccf.as_slice()
+        );
+
+        // 2. Dynamic DID (`0x2C`) + Read (`0x22`) + Periodic (`0x2A`)
+        assert_eq!(
+            lr4.exchange_pdu(
+                ecm,
+                &[
+                    0x2C, 0x01, 0xF2, 0x10, 0xF4, 0x0C, 0x01, 0x02, 0xF4, 0x05, 0x01, 0x01
+                ]
+            )[0]
+            .payload,
+            vec![0x6C, 0x01, 0xF2, 0x10]
+        );
+        let ddid = lr4.exchange_pdu(ecm, &[0x22, 0xF2, 0x10]);
+        assert_eq!(ddid[0].payload.len(), 3 + 3); // 2B RPM + 1B ECT
+        let per = lr4.exchange_pdu(ecm, &[0x2A, 0x01, 0x10]);
+        assert_eq!(per[0].payload[0], 0x6A);
+
+        // 3. ReadMemoryByAddress (`0x23`) + WriteMemoryByAddress (`0x3D`)
+        let m0 = lr4.exchange_pdu(ecm, &[0x23, 0x12, 0x00, 0x00, 0x11]);
+        assert_eq!(&m0[0].payload[1..], lr4.vin.as_bytes());
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x3D, 0x12, 0x00, 0x40, 0x04, 0xDE, 0xAD, 0xBE, 0xEF])[0]
+                .payload[0],
+            0x7D
+        );
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x23, 0x12, 0x00, 0x40, 0x04])[0].payload,
+            vec![0x63, 0xDE, 0xAD, 0xBE, 0xEF]
+        );
+
+        // 4. Flash Transfer (`0x34` -> `0x36` -> `0x37`) + CommControl (`0x28`) + ControlDTCSetting (`0x85`)
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x28, 0x03, 0x01])[0].payload,
+            vec![0x68, 0x03]
+        );
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x85, 0x02])[0].payload,
+            vec![0xC5, 0x02]
+        );
+        assert!(!lr4.inject_dtc("ECM", make_dtc("P0300", 0x00, 0x09))); // suppressed while 0x85 OFF
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x85, 0x01])[0].payload,
+            vec![0xC5, 0x01]
+        );
+        assert!(lr4.inject_dtc("ECM", make_dtc("P0300", 0x00, 0x09)));
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x34, 0x00, 0x22, 0x00, 0x00, 0x00, 0x08])[0].payload[0],
+            0x74
+        );
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x36, 0x01, 1, 2, 3, 4])[0].payload,
+            vec![0x76, 0x01]
+        );
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x36, 0x02, 5, 6, 7, 8])[0].payload,
+            vec![0x76, 0x02]
+        );
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x37])[0].payload,
+            vec![0x77, 0x00, 0x08, 36]
+        );
+
+        // 5. Extended 0x19 subfunctions (0x03, 0x07, 0x0B..0x0E) + SSM 0xA8 + GMLAN 0xA9/0xAA + Ford 0xB1
+        assert_eq!(lr4.exchange_pdu(ecm, &[0x19, 0x03])[0].payload[0], 0x59);
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0x19, 0x07, 0xFF, 0xFF])[0].payload[0],
+            0x59
+        );
+        assert_eq!(lr4.exchange_pdu(ecm, &[0x19, 0x0B])[0].payload[0], 0x59);
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0xA8, 0x00, 0x00, 0x00, 0x00])[0].payload,
+            vec![0xE8, b'S']
+        );
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0xA9, 0x81, 0xFF])[0].payload[0],
+            0xE9
+        );
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0xAA, 0x01, 0x01])[0].payload[0],
+            0xEA
+        );
+        assert_eq!(
+            lr4.exchange_pdu(ecm, &[0xB1, 0x01, 0x02])[0].payload[0],
+            0xF1
+        );
+
+        // 6. Dynamic telemetry physics updates both Mode 01 and OBD-over-UDS 0xF4xx
+        lr4.tick_simulation(1, 500, 65, 2);
+        let spd = lr4.exchange_pdu(ecm, &[0x22, 0xF4, 0x0D]);
+        assert_eq!(spd[0].payload, vec![0x62, 0xF4, 0x0D, 65]);
+    }
+}

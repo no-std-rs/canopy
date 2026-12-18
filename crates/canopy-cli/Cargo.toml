@@ -1,0 +1,17 @@
+[package]
+name = "canopy-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CANopy CLI: multi-brand OBD/UDS emulator server, clean read-only scanner, and cross-validation runner."
+
+[[bin]]
+name = "canopy"
+path = "src/main.rs"
+
+[dependencies]
+canopy-proto = { workspace = true, features = ["alloc"] }
+canopy-emu = { workspace = true }
+canopy-adapters = { workspace = true, features = ["std"] }
+canopy-db = { workspace = true, features = ["alloc"] }
+canopy-capture = { workspace = true }
