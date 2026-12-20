@@ -34,6 +34,7 @@ pub struct VirtualElm327 {
     pub flow_control_auto: bool,
     pub tx_header: CanId,
     pub rx_filter: Option<CanId>,
+    pub can_ext_addr: Option<u8>,
     pub protocol_code: u8,
     pub last_command: String,
     pub battery_volts_mv: u16,
@@ -61,6 +62,7 @@ impl VirtualElm327 {
             flow_control_auto: true,
             tx_header,
             rx_filter: None,
+            can_ext_addr: None,
             protocol_code,
             last_command: String::new(),
             battery_volts_mv: 14_200,
@@ -85,6 +87,7 @@ impl VirtualElm327 {
             CanId::OBD_FUNCTIONAL_11
         };
         self.rx_filter = None;
+        self.can_ext_addr = None;
         self.protocol_code = if is_ext { 7 } else { 6 };
     }
 
@@ -241,15 +244,26 @@ impl VirtualElm327 {
                 String::from("OK")
             }
             // Common Android app AT commands (Carista, LeafSpy, Dr. Prius, Hybrid Assistant, Torque, FORScan)
+            "CEA" => {
+                self.can_ext_addr = None;
+                String::from("OK")
+            }
             "AL" | "NL" | "M0" | "M1" | "V0" | "V1" | "R0" | "R1" | "PC" | "AR" | "D0" | "D1"
-            | "BI" | "KW" | "KW0" | "KW1" | "CS" | "IGN" | "CSM0" | "CSM1" | "CEA" | "LP"
-            | "MA" => {
+            | "BI" | "KW" | "KW0" | "KW1" | "CS" | "IGN" | "CSM0" | "CSM1" | "LP" | "MA" | "FI"
+            | "SI" => {
                 if at == "IGN" {
                     String::from("ON")
                 } else if at == "CS" {
                     String::from("T:00 R:00")
                 } else if at == "MA" {
                     String::from("NO DATA")
+                } else if at == "FI" || at == "SI" {
+                    // ELM327 v1.0 Fast/Slow Init (ISO 14230-4 / 9141-2): never reply '?' on genuine ELM327.
+                    if matches!(self.protocol_code, 3..=5) {
+                        String::from("BUS INIT: OK")
+                    } else {
+                        String::from("BUS INIT: ERROR")
+                    }
                 } else {
                     String::from("OK")
                 }
@@ -309,13 +323,23 @@ impl VirtualElm327 {
                 }
                 String::from("?")
             }
+            _ if at.starts_with("CEA") => {
+                let hex = &at[3..];
+                if hex.len() == 2
+                    && let Ok(ea) = u8::from_str_radix(hex, 16)
+                {
+                    self.can_ext_addr = Some(ea);
+                    return String::from("OK");
+                }
+                String::from("?")
+            }
             _ if at.starts_with("ST")
                 || at.starts_with("SW")
+                || at.starts_with("TA")
                 || at.starts_with("AT")
                 || at.starts_with("CP")
                 || at.starts_with("CF")
                 || at.starts_with("CM")
-                || at.starts_with("CEA")
                 || at.starts_with("PB")
                 || at.starts_with("PP")
                 || at.starts_with("BRD")
@@ -338,11 +362,12 @@ impl VirtualElm327 {
 
     fn handle_st(&self, cmd: &str) -> String {
         match cmd {
-            "STI" => String::from("STN1110 v5.6.5 (CANopy)"),
+            "STI" | "STIX" => String::from("STN1110 v5.6.5 (CANopy)"),
             "STDI" => String::from("CANopy Virtual STN"),
             "STSN" => String::from("111000000001"),
-            "VTI" => String::from("vLinker MC v2.2.92 (CANopy)"),
-            _ if cmd.starts_with("ST") || cmd.starts_with("VT") => String::from("OK"),
+            // Do not claim vLinker (`VTI`/`VT*`) unless vLinker's proprietary `vtswgp` framing is implemented.
+            _ if cmd.starts_with("VT") => String::from("?"),
+            _ if cmd.starts_with("ST") => String::from("OK"),
             _ => String::from("?"),
         }
     }
@@ -365,7 +390,15 @@ impl VirtualElm327 {
         // - Flow Control frame `30 xx yy` flushes buffered Consecutive Frames (when ATCFC0).
         // - Single Frame `0L <L bytes...>` unwraps the explicit ISO-TP PCI length byte.
         let req_bytes: Vec<u8> = if !self.auto_format {
-            let pci = raw_bytes[0] >> 4;
+            let body = if let Some(ea) = self.can_ext_addr
+                && raw_bytes.len() >= 2
+                && raw_bytes[0] == ea
+            {
+                &raw_bytes[1..]
+            } else {
+                &raw_bytes[..]
+            };
+            let pci = body[0] >> 4;
             if pci == 0x3 {
                 if self.pending_cf_frames.is_empty() {
                     return String::from("NO DATA");
@@ -374,14 +407,14 @@ impl VirtualElm327 {
                 self.pending_cf_frames.clear();
                 return out;
             } else if pci == 0x0 {
-                let sf_len = (raw_bytes[0] & 0x0F) as usize;
-                if (1..=7).contains(&sf_len) && raw_bytes.len() > sf_len {
-                    raw_bytes[1..1 + sf_len].to_vec()
+                let sf_len = (body[0] & 0x0F) as usize;
+                if (1..=7).contains(&sf_len) && body.len() > sf_len {
+                    body[1..1 + sf_len].to_vec()
                 } else {
-                    raw_bytes
+                    body.to_vec()
                 }
             } else {
-                raw_bytes
+                body.to_vec()
             }
         } else {
             raw_bytes
@@ -401,22 +434,67 @@ impl VirtualElm327 {
         let mut lines = Vec::new();
         for reply in filtered {
             if self.headers || !self.auto_format {
-                let mut tx = IsoTpTx::new(reply.response_id, &reply.payload, 0x55);
                 let mut frame_lines = Vec::new();
-                while let Some(frame) = tx.next_frame() {
-                    let data_str = format_hex(frame.payload(), self.spaces);
-                    if self.headers {
-                        let id_str = match frame.id {
-                            CanId::Standard(id) => format!("{id:03X}"),
-                            CanId::Extended(id) => format!("{id:08X}"),
-                        };
-                        if self.spaces {
-                            frame_lines.push(format!("{id_str} {data_str}"));
-                        } else {
-                            frame_lines.push(format!("{id_str}{data_str}"));
-                        }
+                let id_str = match reply.response_id {
+                    CanId::Standard(id) => format!("{id:03X}"),
+                    CanId::Extended(id) => format!("{id:08X}"),
+                };
+                if let Some(ea) = self.can_ext_addr {
+                    // ISO 15765-2 Extended Addressing (e.g. Toyota 0x750->0x758 with ATCEA40):
+                    // Byte 0 of every CAN frame carries the target/source extended address `ea`.
+                    let mut raw_frames: Vec<[u8; 8]> = Vec::new();
+                    if reply.payload.len() <= 6 {
+                        let mut f = [0x55u8; 8];
+                        f[0] = ea;
+                        f[1] = reply.payload.len() as u8;
+                        f[2..2 + reply.payload.len()].copy_from_slice(&reply.payload);
+                        raw_frames.push(f);
                     } else {
-                        frame_lines.push(data_str);
+                        let len = reply.payload.len();
+                        let mut ff = [0x55u8; 8];
+                        ff[0] = ea;
+                        ff[1] = 0x10 | (((len >> 8) as u8) & 0x0F);
+                        ff[2] = (len & 0xFF) as u8;
+                        ff[3..8].copy_from_slice(&reply.payload[..5]);
+                        raw_frames.push(ff);
+                        let mut off = 5usize;
+                        let mut sn = 1u8;
+                        while off < len {
+                            let take = (len - off).min(6);
+                            let mut cf = [0x55u8; 8];
+                            cf[0] = ea;
+                            cf[1] = 0x20 | (sn & 0x0F);
+                            cf[2..2 + take].copy_from_slice(&reply.payload[off..off + take]);
+                            raw_frames.push(cf);
+                            off += take;
+                            sn = sn.wrapping_add(1) & 0x0F;
+                        }
+                    }
+                    for f in raw_frames {
+                        let data_str = format_hex(&f, self.spaces);
+                        if self.headers {
+                            if self.spaces {
+                                frame_lines.push(format!("{id_str} {data_str}"));
+                            } else {
+                                frame_lines.push(format!("{id_str}{data_str}"));
+                            }
+                        } else {
+                            frame_lines.push(data_str);
+                        }
+                    }
+                } else {
+                    let mut tx = IsoTpTx::new(reply.response_id, &reply.payload, 0x55);
+                    while let Some(frame) = tx.next_frame() {
+                        let data_str = format_hex(frame.payload(), self.spaces);
+                        if self.headers {
+                            if self.spaces {
+                                frame_lines.push(format!("{id_str} {data_str}"));
+                            } else {
+                                frame_lines.push(format!("{id_str}{data_str}"));
+                            }
+                        } else {
+                            frame_lines.push(data_str);
+                        }
                     }
                 }
                 if !self.auto_format && !self.flow_control_auto && frame_lines.len() > 1 {
@@ -591,5 +669,63 @@ mod tests {
         }
         assert!(leaf.handle_line("2103").contains("7BB101A6103"));
         assert_eq!(leaf.vehicle.discrepancies.len(), 0);
+    }
+
+    #[test]
+    fn carista_extended_addressing_and_toyota_a8_customize() {
+        let mut toyota = VirtualElm327::new(build_brand_vehicle(Brand::Toyota));
+        // Adapter identification: STN1110 supported, vLinker VT* unsupported (`?`)
+        assert!(toyota.handle_line("STIX").contains("STN1110"));
+        assert!(toyota.handle_line("VTI").contains('?'));
+        // KWP fast init works on protocol 5, errors on CAN protocol 6
+        assert!(toyota.handle_line("ATSP5").contains("OK"));
+        assert!(toyota.handle_line("ATFI").contains("BUS INIT: OK"));
+        assert!(toyota.handle_line("ATSP6").contains("OK"));
+        assert!(toyota.handle_line("ATFI").contains("BUS INIT: ERROR"));
+
+        // Single-ECU functional 09 02 VIN (no duplicate HV_ECU VIN response)
+        for cmd in ["ATD", "ATE0", "ATS0", "ATH0", "ATCAF1", "ATSP6"] {
+            assert!(toyota.handle_line(cmd).contains("OK"), "failed {cmd}");
+        }
+        let vin_resp = toyota.handle_line("0902");
+        assert_eq!(
+            vin_resp.matches("0:4902").count(),
+            1,
+            "expected single VIN: {vin_resp}"
+        );
+        assert!(
+            vin_resp.contains("4A5444"),
+            "missing JTD prefix: {vin_resp}"
+        );
+
+        // ISO 15765-2 Extended Addressing on Toyota Main Body ECU (0x750->0x758, EA 0x40)
+        for cmd in [
+            "ATH1",
+            "ATCAF0",
+            "ATCFC1",
+            "ATSH750",
+            "ATCRA758",
+            "ATCEA40",
+            "ATTA40",
+            "ATFCSH750",
+            "ATFCSD40300010",
+            "ATFCSM1",
+        ] {
+            assert!(toyota.handle_line(cmd).contains("OK"), "failed {cmd}");
+        }
+        assert!(toyota.handle_line("013E1").contains("75840017E5555555555"));
+
+        // Toyota 0xA8 0x03 Customize TLV & 32-byte UDS 22 2200 support bitmap over extended addressing
+        let a8 = toyota.handle_line("02A803AAAAAAAA");
+        assert!(
+            a8.contains("7584010") && a8.contains("E8030101FF"),
+            "bad A803: {a8}"
+        );
+        let bm = toyota.handle_line("03222200AAAAAA");
+        assert!(
+            bm.contains("758401023622200"),
+            "expected 35-byte (0x23) 22 2200: {bm}"
+        );
+        assert_eq!(toyota.vehicle.discrepancies.len(), 0);
     }
 }

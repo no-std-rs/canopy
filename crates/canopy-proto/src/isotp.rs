@@ -367,7 +367,7 @@ mod tests {
         msg[0] = 0x49;
         msg[1] = 0x02;
         msg[2] = 0x01;
-        msg[3..20].copy_from_slice(b"SALAK2D40CA000001");
+        msg[3..20].copy_from_slice(b"SALAK2D42CA000001");
 
         let mut tx = IsoTpTx::new(id, &msg, 0x55);
         let mut rx = IsoTpRx::<64>::new();

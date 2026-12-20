@@ -200,7 +200,7 @@ pub fn build_brand_vehicle(brand: Brand) -> VehicleEmulator {
 
 /// 2012 Land Rover Discovery 4 / LR4 (5.0 V8 508PN) — 32-ECU HS-CAN + MS-CAN topology.
 fn build_jlr_lr4() -> VehicleEmulator {
-    let vin = "SALAK2D40CA000001";
+    let vin = "SALAK2D42CA000001";
     let hs = LinkConfig::STANDARD_HS_CAN_500K;
     let ms = LinkConfig::MS_CAN_125K;
 
@@ -636,7 +636,7 @@ fn build_jlr_lr4() -> VehicleEmulator {
 
 /// 2014 Toyota Prius+ / Prius V (ZVW40, 2ZR-FXE Hybrid Synergy Drive).
 fn build_toyota_prius_plus() -> VehicleEmulator {
-    let vin = "JTDZS3EU003000001";
+    let vin = "JTDZN3EU8E3000002";
     let hs = LinkConfig::STANDARD_HS_CAN_500K;
 
     let mut ecm = std_ecu(
@@ -816,6 +816,95 @@ fn build_toyota_prius_plus() -> VehicleEmulator {
         hs,
         ecus,
     );
+
+    // Toyota P4/P5 Customize & LDS discovery tables (verified against Toyota V33.20 SetLink/Filter/Service):
+    // - UDS 22 2000/2100/2200/2300 (& GW 22 0100): 32-byte (256-bit) supported-DID bitmaps
+    // - KWP-over-CAN 0xA8 0x03 (Customize) & 0xA8 0x01 (LDS): TLV `[pid, len, mask_bytes...]`
+    let a8_03_groups: &[(u8, usize)] = &[
+        (0x01, 1),
+        (0x02, 1),
+        (0x03, 1),
+        (0x05, 1),
+        (0x09, 1),
+        (0x0B, 1),
+        (0x13, 1),
+        (0x15, 1),
+        (0x16, 1),
+        (0x18, 1),
+        (0x1B, 1),
+        (0x26, 1),
+        (0x2F, 1),
+        (0x33, 2),
+        (0x34, 1),
+        (0x35, 1),
+        (0x36, 5),
+        (0x38, 1),
+        (0x3F, 1),
+        (0x41, 2),
+        (0x42, 6),
+        (0x44, 11),
+        (0x4B, 1),
+        (0x5D, 9),
+        (0x61, 1),
+        (0x62, 2),
+        (0x6C, 1),
+        (0x78, 1),
+        (0x84, 3),
+        (0x96, 1),
+        (0x98, 1),
+        (0xAB, 1),
+        (0xC2, 1),
+        (0xC4, 1),
+        (0xDA, 1),
+        (0xF1, 1),
+        (0xFD, 1),
+    ];
+    let mut a8_03_tlv = Vec::new();
+    for &(pid, len) in a8_03_groups {
+        a8_03_tlv.push(pid);
+        a8_03_tlv.push(len as u8);
+        a8_03_tlv.extend(core::iter::repeat_n(0xFFu8, len));
+    }
+    let a8_01_groups: &[(u8, usize)] = &[
+        (0x01, 12),
+        (0x02, 2),
+        (0x03, 10),
+        (0x06, 5),
+        (0x07, 4),
+        (0x09, 6),
+        (0x0A, 6),
+        (0x0B, 6),
+        (0x0C, 2),
+        (0x20, 4),
+        (0x21, 9),
+    ];
+    let mut a8_01_tlv = Vec::new();
+    for &(pid, len) in a8_01_groups {
+        a8_01_tlv.push(pid);
+        a8_01_tlv.push(len as u8);
+        a8_01_tlv.extend(core::iter::repeat_n(0xFFu8, len));
+    }
+    for ecu in &mut veh.ecus {
+        for &did in &[0x2000u16, 0x2100, 0x2200, 0x2300] {
+            ecu.dids.entry(did).or_insert_with(|| vec![0xFFu8; 32]);
+        }
+        if ecu.cfg.short_name == "GW" {
+            ecu.dids.entry(0x0100).or_insert_with(|| vec![0xFFu8; 32]);
+        }
+        ecu.toyota_a8.insert(0x01, a8_01_tlv.clone());
+        ecu.toyota_a8.insert(0x03, a8_03_tlv.clone());
+        for &(pid, len) in a8_03_groups {
+            ecu.kwp_locals
+                .entry(pid)
+                .or_insert_with(|| vec![0x00u8; len]);
+        }
+        if matches!(ecu.cfg.short_name.as_str(), "ECM" | "ADAS") {
+            // Toyota KWP 21 C1 ECU variant/calibration identification block
+            ecu.kwp_locals
+                .entry(0xC1)
+                .or_insert_with(|| b"89661-47470\0".to_vec());
+        }
+    }
 
     // Seed authentic ZVW40 Prius+ Dr. Prius / Hybrid Assistant KWP 0x21 live telemetry blocks
     if let Some(hv_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "HV_ECU") {
@@ -1164,7 +1253,27 @@ fn build_nissan() -> VehicleEmulator {
             "body",
             hs,
             0x749,
-            0x769,
+            0x74A,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "OBC",
+            "On-Board Charger / Power Delivery Module",
+            "hybrid",
+            hs,
+            0x792,
+            0x793,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "IPDM",
+            "Intelligent Power Distribution Module (E/R)",
+            "body",
+            hs,
+            0x746,
+            0x783,
             vin,
             vec![],
         ),
@@ -1318,7 +1427,7 @@ fn build_nissan() -> VehicleEmulator {
             "adas",
             hs,
             0x7B7,
-            0x7BF,
+            0x7BA,
             vin,
             vec![],
         ),
@@ -2055,7 +2164,7 @@ fn build_psa() -> VehicleEmulator {
             "chassis",
             hs,
             0x760,
-            0x768,
+            0x660,
             vin,
             vec![],
         ),
@@ -2065,7 +2174,7 @@ fn build_psa() -> VehicleEmulator {
             "safety",
             hs,
             0x737,
-            0x73F,
+            0x717,
             vin,
             vec![],
         ),
@@ -2152,7 +2261,7 @@ fn build_fiat() -> VehicleEmulator {
             "chassis",
             hs,
             0x760,
-            0x768,
+            0x660,
             vin,
             vec![],
         ),
@@ -2182,7 +2291,7 @@ fn build_fiat() -> VehicleEmulator {
             "hvac",
             hs,
             0x733,
-            0x73B,
+            0x713,
             vin,
             vec![],
         ),
@@ -2324,7 +2433,7 @@ fn build_opel() -> VehicleEmulator {
             "body",
             hs,
             0x688,
-            0x6A8,
+            0x511,
             vin,
             vec![],
         ),
@@ -2344,7 +2453,7 @@ fn build_opel() -> VehicleEmulator {
             "chassis",
             hs,
             0x760,
-            0x768,
+            0x660,
             vin,
             vec![],
         ),
@@ -2354,7 +2463,7 @@ fn build_opel() -> VehicleEmulator {
             "safety",
             hs,
             0x737,
-            0x73F,
+            0x717,
             vin,
             vec![],
         ),

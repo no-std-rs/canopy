@@ -305,8 +305,8 @@ def run_brand_validation(brand: str, uds_tx: str, uds_rx: str, expected_vin: str
 
 def main():
     matrix = [
-        ("jlr", "726", "72E", "SALAK2D40CA000001", 640.0),
-        ("toyota", "7E0", "7E8", "JTDZS3EU003000001", 1150.0),
+        ("jlr", "726", "72E", "SALAK2D42CA000001", 640.0),
+        ("toyota", "7E0", "7E8", "JTDZN3EU8E3000002", 1150.0),
         ("nissan", "7E0", "7E8", "SJNFAAZE1U0000001", 720.0),
         ("vag", "7E0", "7E8", "WVWZZZAUZHW000001", 780.0),
         ("bmw", "7E0", "7E8", "WBA3A5C50DF000001", 680.0),

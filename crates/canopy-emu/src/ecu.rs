@@ -105,6 +105,8 @@ pub struct EcuNode {
     pub status_availability_mask: u8,
     /// Whether `0x21 0x81 / 0xB0` falls back to returning ASCII VIN (false on Toyota ECM where 0x7DF 21 81 belongs to HV_ECU).
     pub kwp_vin_fallback: bool,
+    /// Toyota KWP-over-CAN Service `0xA8 <subfunc>` TLV support tables (`0x01` LDS, `0x02` Active Test, `0x03` Customize).
+    pub toyota_a8: BTreeMap<u8, Vec<u8>>,
 }
 
 impl EcuNode {
@@ -206,6 +208,7 @@ impl EcuNode {
             freeze_frame,
             status_availability_mask: 0xFF,
             kwp_vin_fallback: true,
+            toyota_a8: BTreeMap::new(),
         }
     }
 
@@ -614,7 +617,14 @@ impl EcuNode {
                 discrepancy: None,
             },
             0x02 => {
-                if let Some(vin) = &self.cfg.vin {
+                // On real multi-ECU CAN vehicles (Toyota Prius+, JLR LR4), secondary powertrain ECUs
+                // (TCM/HV_ECU) do not duplicate ECM's Mode 09 PID 02 VIN on functional 0x7DF broadcasts.
+                let is_secondary_obd = self.cfg.responds_to_obd_functional
+                    && matches!(
+                        self.cfg.short_name.as_str(),
+                        "TCM" | "EGS" | "HV_ECU" | "GS"
+                    );
+                if !is_secondary_obd && let Some(vin) = &self.cfg.vin {
                     let mut out = vec![0x49, 0x02, 0x01];
                     out.extend_from_slice(vin.as_bytes());
                     EcuReply {

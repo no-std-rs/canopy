@@ -668,6 +668,17 @@ impl EcuNode {
 
     /// `0xA8` Subaru Select Monitor (SSM) ReadSingleAddress (`[A8, pad, addr24...]`).
     pub(crate) fn handle_subaru_ssm_read(&self, req: &[u8]) -> EcuReply {
+        // Toyota KWP-over-CAN Service 0xA8 <subfunc> (`0x01` LDS, `0x02` Active Test, `0x03` Customize):
+        // Positive response is `0xE8 <subfunc> [TLV: <pid: u8> <len: u8> <mask: [u8; len]> ...]`.
+        if req.len() == 2
+            && let Some(tlv) = self.toyota_a8.get(&req[1])
+        {
+            let mut out = Vec::with_capacity(2 + tlv.len());
+            out.push(0xE8);
+            out.push(req[1]);
+            out.extend_from_slice(tlv);
+            return self.ok_reply(out);
+        }
         if req.len() < 5 {
             return Self::nrc(
                 0xA8,

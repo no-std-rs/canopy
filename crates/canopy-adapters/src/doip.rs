@@ -357,7 +357,7 @@ mod tests {
             Vec::new(),
         ));
         assert_eq!(ann[0].payload_type, payload_type::VEHICLE_ANNOUNCEMENT);
-        assert_eq!(&ann[0].payload[..17], b"SALAK2D40CA000001");
+        assert_eq!(&ann[0].payload[..17], b"SALAK2D42CA000001");
 
         // 2. Routing Activation
         let mut ra = vec![0x0E, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -402,7 +402,7 @@ mod tests {
 
         let mut client = tcp::DoipClient::connect(&addr, 0x0E80).unwrap();
         let vin = client.exchange_uds(0x17E0, &[0x22, 0xF1, 0x90]).unwrap();
-        assert_eq!(&vin[3..], b"SALAK2D40CA000001");
+        assert_eq!(&vin[3..], b"SALAK2D42CA000001");
         let bcm_dtcs = client.exchange_uds(0x1726, &[0x19, 0x02, 0xAF]).unwrap();
         assert_eq!(bcm_dtcs.len(), 3 + 4 * 4);
         drop(client);
