@@ -1,20 +1,33 @@
-[package]
-name = "canopy-adapters"
-version = "0.0.0"
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-homepage.workspace = true
-readme = "../../README.md"
-description = "Virtual ELM327/STN, VCI, and TCP/PTY adapter bridges + JSONL discrepancy logger for CANopy."
-keywords = ["elm327", "obd2", "uds", "doip", "no-std"]
-categories = ["no-std", "hardware-support", "network-programming"]
+[dependencies.canopy-emu]
+workspace = true
+
+[dependencies.canopy-proto]
+features = ["alloc"]
+workspace = true
 
 [features]
 default = []
 std = []
 
-[dependencies]
-canopy-proto = { workspace = true, features = ["alloc"] }
-canopy-emu = { workspace = true }
+[package]
+categories = ["no-std", "hardware-support", "network-programming"]
+description = "Virtual ELM327/STN, VCI, and TCP/PTY adapter bridges + JSONL discrepancy logger for CANopy."
+keywords = ["elm327", "obd2", "uds", "doip", "no-std"]
+name = "canopy-adapters"
+readme = "../../README.md"
+version = "0.1.0"
+
+[package.edition]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.rust-version]
+workspace = true

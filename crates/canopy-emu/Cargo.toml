@@ -1,19 +1,32 @@
-[package]
-name = "canopy-emu"
-version = "0.0.0"
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-homepage.workspace = true
-readme = "../../README.md"
-description = "Deterministic #![no_std] multi-brand OBD-II / UDS / CAN vehicle and ECU emulator with discrepancy tracing."
-keywords = ["obd2", "uds", "emulator", "automotive", "no-std"]
-categories = ["no-std", "embedded", "simulation"]
+[dependencies.canopy-db]
+workspace = true
+
+[dependencies.canopy-proto]
+features = ["alloc"]
+workspace = true
 
 [features]
 default = []
 
-[dependencies]
-canopy-proto = { workspace = true, features = ["alloc"] }
-canopy-db = { workspace = true }
+[package]
+categories = ["no-std", "embedded", "simulation"]
+description = "Deterministic #![no_std] multi-brand OBD-II / UDS / CAN vehicle and ECU emulator with discrepancy tracing."
+keywords = ["obd2", "uds", "emulator", "automotive", "no-std"]
+name = "canopy-emu"
+readme = "../../README.md"
+version = "0.1.0"
+
+[package.edition]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.rust-version]
+workspace = true
