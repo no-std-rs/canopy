@@ -40,6 +40,8 @@ pub struct VehicleEmulator {
     pub default_link: LinkConfig,
     pub mode: EmulatorMode,
     pub ecus: Vec<EcuNode>,
+    /// Authentic passive CAN broadcast frames emitted on `ATMA` (filtered by `ATCRA`).
+    pub passive_frames: Vec<(CanId, Vec<u8>)>,
     pub traces: Vec<TraceEntry>,
     pub discrepancies: Vec<DiscrepancyRecord>,
     rx_states: BTreeMap<CanId, IsoTpRx<4096>>,
@@ -107,6 +109,7 @@ impl VehicleEmulator {
             default_link,
             mode: EmulatorMode::OracleFullActions,
             ecus,
+            passive_frames: Vec::new(),
             traces: Vec::new(),
             discrepancies: Vec::new(),
             rx_states: BTreeMap::new(),

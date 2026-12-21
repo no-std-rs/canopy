@@ -1101,6 +1101,9 @@ fn build_nissan() -> VehicleEmulator {
         .insert(0x1205, 892u16.to_be_bytes().to_vec()); // L1/L2 AC Charges: 892
     charger.uds_dids.insert(0x1234, vec![0x02]); // Charger status
     charger.uds_dids.insert(0x1236, vec![0x00, 0x3D]); // Charger temp
+    charger
+        .uds_dids
+        .insert(0x124E, vec![0x00, 0x72, 0x00, 0x98]); // VCM telemetry block (Leaf_2011_ZE0_Messages_VCM + LeafSpy)
     charger.uds_dids.insert(0x1255, vec![0x00, 0x00]); // EVSE current
     charger.uds_dids.insert(0x125C, vec![0x00, 0x00]); // VCM extended status (polled by LeafSpy Pro)
     charger.uds_dids.insert(0x1261, vec![0x00]); // A/C est power
@@ -1173,6 +1176,7 @@ fn build_nissan() -> VehicleEmulator {
     tcu.uds_dids.insert(0x0202, vec![145]); // FR 36.25 psi
     tcu.uds_dids.insert(0x0203, vec![146]); // RR 36.5 psi
     tcu.uds_dids.insert(0x0204, vec![145]); // RL 36.25 psi
+    tcu.uds_dids.insert(0x1510, vec![0x00, 0x00]); // TCU status/version (NISSAN_CMD.CVD + LeafSpy)
 
     let mut radar = std_ecu(
         "RADAR",
@@ -1440,6 +1444,37 @@ fn build_nissan() -> VehicleEmulator {
         hs,
         ecus,
     );
+
+    // Authentic passive CAR-CAN / EV-CAN broadcast frames (verified against CAR-can_AZE0.dbc & OVMS-3)
+    veh.passive_frames = vec![
+        // 0x385: Passive TPMS (FL=36.0, FR=36.25, RR=36.5, RL=36.25 psi, valid mask 0xFC)
+        (
+            CanId::standard(0x385).unwrap(),
+            vec![0x00, 0x00, 144, 145, 146, 145, 0xFC, 0x00],
+        ),
+        // 0x421: Shifter position (0x08 = Park)
+        (CanId::standard(0x421).unwrap(), vec![0x08]),
+        // 0x1DB: LBC HV Bus Voltage (~380.0V = 760*0.5V) & Pack Current (0A)
+        (
+            CanId::standard(0x1DB).unwrap(),
+            vec![0x00, 0x00, 0xBE, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ),
+        // 0x55B: LBC True SOC (~77.3%)
+        (
+            CanId::standard(0x55B).unwrap(),
+            vec![0xC1, 0x40, 0xAA, 0x00, 0xE0, 0x00, 0x00, 0x00],
+        ),
+        // 0x5BC: LBC GIDS / SOH
+        (
+            CanId::standard(0x5BC).unwrap(),
+            vec![0x78, 0x00, 0x00, 0x00, 0xB3, 0x00, 0x00, 0x00],
+        ),
+        // 0x5C0: LBC Battery Module Temperatures
+        (
+            CanId::standard(0x5C0).unwrap(),
+            vec![0x40, 0x00, 0x4A, 0x00, 0x4C, 0x00, 0x00, 0x00],
+        ),
+    ];
 
     // Seed exact OVMS-3 (MIT) & real 2019 ZE1 capture KWP 0x21 LBC/HVAC telemetry blocks directly on ZE1 ECUs
     if let Some(lbc_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "LBC") {

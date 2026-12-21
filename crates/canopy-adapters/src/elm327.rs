@@ -256,7 +256,36 @@ impl VirtualElm327 {
                 } else if at == "CS" {
                     String::from("T:00 R:00")
                 } else if at == "MA" {
-                    String::from("NO DATA")
+                    let matching: Vec<_> = self
+                        .vehicle
+                        .passive_frames
+                        .iter()
+                        .filter(|(id, _)| self.rx_filter.is_none_or(|f| f == *id))
+                        .take(if self.rx_filter.is_some() { 1 } else { 4 })
+                        .collect();
+                    if matching.is_empty() {
+                        String::from("NO DATA")
+                    } else {
+                        let eol = if self.linefeeds { "\r\n" } else { "\r" };
+                        let mut out = Vec::with_capacity(matching.len());
+                        for (id, payload) in matching {
+                            let data_str = format_hex(payload, self.spaces);
+                            if self.headers {
+                                let id_str = match id {
+                                    CanId::Standard(v) => format!("{v:03X}"),
+                                    CanId::Extended(v) => format!("{v:08X}"),
+                                };
+                                if self.spaces {
+                                    out.push(format!("{id_str} {data_str}"));
+                                } else {
+                                    out.push(format!("{id_str}{data_str}"));
+                                }
+                            } else {
+                                out.push(data_str);
+                            }
+                        }
+                        out.join(eol)
+                    }
                 } else if at == "FI" || at == "SI" {
                     // ELM327 v1.0 Fast/Slow Init (ISO 14230-4 / 9141-2): never reply '?' on genuine ELM327.
                     if matches!(self.protocol_code, 3..=5) {
@@ -266,6 +295,19 @@ impl VirtualElm327 {
                     }
                 } else {
                     String::from("OK")
+                }
+            }
+            _ if at.starts_with("CV") && at.len() == 6 => {
+                // ELM327 Calibrate Voltage (`ATCV dddd`, e.g. `ATCV 1424` -> 14.24V, `ATCV 0000` -> reset)
+                if let Ok(centivolts) = at[2..].parse::<u16>() {
+                    self.battery_volts_mv = if centivolts == 0 {
+                        14200
+                    } else {
+                        centivolts.saturating_mul(10)
+                    };
+                    String::from("OK")
+                } else {
+                    String::from("?")
                 }
             }
             _ if at.starts_with("SP") => {
@@ -727,5 +769,28 @@ mod tests {
             "expected 35-byte (0x23) 22 2200: {bm}"
         );
         assert_eq!(toyota.vehicle.discrepancies.len(), 0);
+    }
+
+    #[test]
+    fn leafspy_ze1_atcv_dids_and_passive_tpms_atma() {
+        let mut leaf = VirtualElm327::new(build_brand_vehicle(Brand::Nissan));
+        for cmd in [
+            "ATE0",
+            "ATL0",
+            "ATSP6",
+            "ATH1",
+            "ATS0",
+            "ATCAF0",
+            "ATCV 1424",
+            "ATSH797",
+        ] {
+            assert!(leaf.handle_line(cmd).contains("OK"), "failed {cmd}");
+        }
+        assert!(leaf.handle_line("0322124E").contains("79A0762124E00720098"));
+        assert!(leaf.handle_line("ATSH758").contains("OK"));
+        assert!(leaf.handle_line("03221510").contains("778056215100000"));
+        assert!(leaf.handle_line("ATCRA385").contains("OK"));
+        assert!(leaf.handle_line("ATMA").contains("385000090919291FC00"));
+        assert_eq!(leaf.vehicle.discrepancies.len(), 0);
     }
 }
