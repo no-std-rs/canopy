@@ -34,6 +34,8 @@ jobs:
         run: cargo test --locked --workspace
       - name: Validate all 28 emulated brands & read-only guardrails
         run: cargo run --locked -p canopy-cli -- validate-all
+      - name: Package workspace crates
+        run: cargo package --workspace --locked
 
   nostd:
     name: Bare-metal no_std

@@ -1,9 +1,15 @@
 [package]
 name = "canopy-capture"
-version.workspace = true
+version = "0.0.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
 description = "Clean-room #![no_std] read-only vehicle scanner, session snapshot store, and diff processor."
+keywords = ["obd2", "uds", "automotive", "telemetry", "no-std"]
+categories = ["no-std", "embedded", "hardware-support"]
 
 [features]
 default = []

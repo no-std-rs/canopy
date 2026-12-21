@@ -1,9 +1,15 @@
 [package]
 name = "canopy-cli"
-version.workspace = true
+version = "0.0.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
 description = "CANopy CLI: multi-brand OBD/UDS emulator server, clean read-only scanner, and cross-validation runner."
+keywords = ["obd2", "uds", "elm327", "automotive", "cli"]
+categories = ["command-line-utilities", "hardware-support", "simulation"]
 
 [[bin]]
 name = "canopy"

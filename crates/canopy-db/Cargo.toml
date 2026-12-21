@@ -1,9 +1,15 @@
 [package]
 name = "canopy-db"
-version.workspace = true
+version = "0.0.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
 description = "Zero-allocation, zero-copy #![no_std] vehicle/ECU/PID/DTC binary knowledge database."
+keywords = ["obd2", "uds", "automotive", "can", "no-std"]
+categories = ["no-std", "no-std::no-alloc", "embedded", "database-implementations"]
 
 [features]
 default = []

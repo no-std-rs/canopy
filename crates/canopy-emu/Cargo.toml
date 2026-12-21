@@ -1,9 +1,15 @@
 [package]
 name = "canopy-emu"
-version.workspace = true
+version = "0.0.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
 description = "Deterministic #![no_std] multi-brand OBD-II / UDS / CAN vehicle and ECU emulator with discrepancy tracing."
+keywords = ["obd2", "uds", "emulator", "automotive", "no-std"]
+categories = ["no-std", "embedded", "simulation"]
 
 [features]
 default = []
