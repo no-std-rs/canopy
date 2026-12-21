@@ -16,7 +16,7 @@ Runs everywhere: bare-metal microcontrollers (ESP32 RISC-V, ARM Cortex-M), WebAs
 |---|---|---|
 | `canopy-proto` | zero-alloc | Link-layer specs, CAN/CAN-FD frames, ISO-TP (ISO 15765-2 classic & 64-byte CAN-FD), DBC signal decoder, read-only OBD-II & UDS/KWP/GMLAN/SSM codecs, DTC decoding |
 | `canopy-db` | zero-alloc, zero-copy | Immutable binary `CNDB` v2 vehicle/ECU/PID/DTC/DID/formula catalog, 96 SAE J1979 Mode 01 PIDs, 28 brand protocol profiles, deep garage profiles (LR4, Prius+ ZVW40, Leaf ZE1), 76 coding options, and 28 service/reset workflow specs readable directly from flash or `mmap` |
-| `canopy-emu` | `alloc` | Deterministic multi-brand virtual vehicle & ECU emulator (28 brands, 264 ECUs): full ISO 14229-1 UDS (`0x10..0x85`), ISO 14230-3 KWP2000, 256B multi-frame CCF, flash transfer (`0x34..0x37`), all 28 service/reset workflows, dynamic telemetry physics, fault injection, and discrepancy tracking |
+| `canopy-emu` | `alloc` | Deterministic multi-brand virtual vehicle & ECU emulator (28 brands, 266 ECUs): full ISO 14229-1 UDS (`0x10..0x85`), ISO 14230-3 KWP2000, 256B multi-frame CCF, flash transfer (`0x34..0x37`), all 28 service/reset workflows, dynamic telemetry physics, fault injection, and discrepancy tracking |
 | `canopy-adapters` | `alloc` + optional `std` | Virtual ELM327/STN (`ATCAF0`/`ATCFC0`, `ATSW`, `ATSP 1..C`), serial/TCP ELM327 client, ISO 13400-2 DoIP gateway & TCP server/client, legacy links (KWP K-line, ISO 9141-2, J1850 PWM/VPW, BMW DS2, VW TP 2.0, SAE J1939), Linux SocketCAN (`vcan0`/`can0`), and incremental JSONL session logging |
 | `canopy-capture` | `alloc` | Clean read-only `CanopyScanner`, immutable `VehicleSnapshot`, and multi-session DTC diffing |
 | `canopy-cli` | `std` | CLI to run ELM327/DoIP/SocketCAN brand emulators, scan vehicles, read garage dashboards, run strictly read-only ECU/DID/LID/CCF discovery & backups, passively decode CAN logs (`sniff`), exercise options & 28 service workflows, build/inspect `.cndb` catalogs, and validate all 28 brands |
@@ -27,7 +27,7 @@ Runs everywhere: bare-metal microcontrollers (ESP32 RISC-V, ARM Cortex-M), WebAs
 # List all 28 emulated brand profiles
 cargo run -p canopy-cli -- brands
 
-# Validate all 28 brands (264 ECUs, read-only scanner + CNDB zero-copy + ELM327 oracle)
+# Validate all 28 brands (266 ECUs, read-only scanner + CNDB zero-copy + ELM327 oracle)
 cargo run -p canopy-cli -- validate-all
 
 # Run a clean read-only scan against the Land Rover Discovery 4 / LR4 emulator
@@ -76,6 +76,10 @@ python3 -m pip install obd udsoncan pyserial
 cargo build -p canopy-cli
 python3 tools/cross_validate_3p.py
 ```
+
+## Releases
+
+Workspace crates (`canopy-proto`, `canopy-db`, `canopy-emu`, `canopy-capture`, `canopy-adapters`, `canopy-cli`) are versioned and published to [crates.io](https://crates.io) via Runnerless Release Please. See [RELEASING.md](RELEASING.md) for the release and publication workflow.
 
 ## License
 
