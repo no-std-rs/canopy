@@ -16,6 +16,8 @@ file, changelog, and `<crate>-vX.Y.Z` tag namespace.
 
 ## Release lifecycle
 
+Initial baseline tags (`<crate>-v0.0.0`) anchor each track's first Release Please range so the first release proposes `0.1.0` for all six crates.
+
 1. **Proposal**: On conventional commits (`feat`, `fix`, `perf`) merged to `main`,
    Runnerless opens one atomic release PR on
    `release-please--branches--main--tracks--cargo-workspace`, updating crate
