@@ -1,18 +1,28 @@
-[package]
-name = "canopy-proto"
-version = "0.0.0"
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-homepage.workspace = true
-readme = "../../README.md"
-description = "Zero-allocation #![no_std] OBD-II, UDS, ISO-TP, CAN/CAN-FD, and multi-protocol automotive wire definitions."
-keywords = ["obd2", "uds", "isotp", "can", "no-std"]
-categories = ["no-std", "no-std::no-alloc", "embedded", "network-programming"]
+[dependencies]
 
 [features]
-default = []
 alloc = []
+default = []
 
-[dependencies]
+[package]
+categories = ["no-std", "no-std::no-alloc", "embedded", "network-programming"]
+description = "Zero-allocation #![no_std] OBD-II, UDS, ISO-TP, CAN/CAN-FD, and multi-protocol automotive wire definitions."
+keywords = ["obd2", "uds", "isotp", "can", "no-std"]
+name = "canopy-proto"
+readme = "../../README.md"
+version = "0.1.0"
+
+[package.edition]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.rust-version]
+workspace = true

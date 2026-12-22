@@ -1,25 +1,36 @@
 [workspace]
+members = ["crates/canopy-proto", "crates/canopy-db", "crates/canopy-emu", "crates/canopy-capture", "crates/canopy-adapters", "crates/canopy-cli"]
 resolver = "2"
-members = [
-    "crates/canopy-proto",
-    "crates/canopy-db",
-    "crates/canopy-emu",
-    "crates/canopy-capture",
-    "crates/canopy-adapters",
-    "crates/canopy-cli",
-]
+
+[workspace.dependencies.canopy-adapters]
+default-features = false
+path = "crates/canopy-adapters"
+version = "0.1.0"
+
+[workspace.dependencies.canopy-capture]
+default-features = false
+path = "crates/canopy-capture"
+version = "0.1.0"
+
+[workspace.dependencies.canopy-db]
+default-features = false
+path = "crates/canopy-db"
+version = "0.1.0"
+
+[workspace.dependencies.canopy-emu]
+default-features = false
+path = "crates/canopy-emu"
+version = "0.1.0"
+
+[workspace.dependencies.canopy-proto]
+default-features = false
+path = "crates/canopy-proto"
+version = "0.1.0"
 
 [workspace.package]
+description = "Zero-allocation #![no_std] Rust automotive observability, OBD-II/UDS protocol engine, multi-brand ECU emulator, and vehicle knowledge database."
 edition = "2024"
-rust-version = "1.88"
+homepage = "https://github.com/no-std-rs/canopy"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/no-std-rs/canopy"
-homepage = "https://github.com/no-std-rs/canopy"
-description = "Zero-allocation #![no_std] Rust automotive observability, OBD-II/UDS protocol engine, multi-brand ECU emulator, and vehicle knowledge database."
-
-[workspace.dependencies]
-canopy-proto = { version = "0.0.0", path = "crates/canopy-proto", default-features = false }
-canopy-db = { version = "0.0.0", path = "crates/canopy-db", default-features = false }
-canopy-emu = { version = "0.0.0", path = "crates/canopy-emu", default-features = false }
-canopy-capture = { version = "0.0.0", path = "crates/canopy-capture", default-features = false }
-canopy-adapters = { version = "0.0.0", path = "crates/canopy-adapters", default-features = false }
+rust-version = "1.88"

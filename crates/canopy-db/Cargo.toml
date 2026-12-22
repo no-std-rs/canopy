@@ -1,19 +1,29 @@
-[package]
-name = "canopy-db"
-version = "0.0.0"
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-homepage.workspace = true
-readme = "../../README.md"
-description = "Zero-allocation, zero-copy #![no_std] vehicle/ECU/PID/DTC binary knowledge database."
-keywords = ["obd2", "uds", "automotive", "can", "no-std"]
-categories = ["no-std", "no-std::no-alloc", "embedded", "database-implementations"]
+[dependencies.canopy-proto]
+workspace = true
 
 [features]
-default = []
 alloc = []
+default = []
 
-[dependencies]
-canopy-proto = { workspace = true }
+[package]
+categories = ["no-std", "no-std::no-alloc", "embedded", "database-implementations"]
+description = "Zero-allocation, zero-copy #![no_std] vehicle/ECU/PID/DTC binary knowledge database."
+keywords = ["obd2", "uds", "automotive", "can", "no-std"]
+name = "canopy-db"
+readme = "../../README.md"
+version = "0.1.0"
+
+[package.edition]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.rust-version]
+workspace = true
