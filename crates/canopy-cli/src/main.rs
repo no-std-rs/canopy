@@ -38,6 +38,10 @@ impl ReadOnlyBus for LiveTcpBus {
     fn exchange(&mut self, target: CanId, payload: &[u8]) -> Result<Vec<(CanId, Vec<u8>)>, String> {
         self.0.exchange_pdu(target, payload)
     }
+
+    fn set_isotp_pair(&mut self, tx: CanId, rx: Option<CanId>) -> Result<(), String> {
+        self.0.set_isotp_pair(tx, rx)
+    }
 }
 
 struct LiveSerialBus(SerialElm327Bus);
@@ -45,6 +49,10 @@ struct LiveSerialBus(SerialElm327Bus);
 impl ReadOnlyBus for LiveSerialBus {
     fn exchange(&mut self, target: CanId, payload: &[u8]) -> Result<Vec<(CanId, Vec<u8>)>, String> {
         self.0.exchange_pdu(target, payload)
+    }
+
+    fn set_isotp_pair(&mut self, tx: CanId, rx: Option<CanId>) -> Result<(), String> {
+        self.0.set_isotp_pair(tx, rx)
     }
 }
 
@@ -1265,6 +1273,10 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                 let payload = if let Some(hit) = cache.get(&(spec.tx_id, sid, id_key)) {
                     hit.clone()
                 } else {
+                    bus.set_isotp_pair(
+                        CanId::Standard(spec.tx_id),
+                        Some(CanId::Standard(spec.rx_id)),
+                    )?;
                     let replies = bus.exchange(CanId::Standard(spec.tx_id), &req_bytes)?;
                     let Some((_, resp)) = replies
                         .into_iter()
@@ -1294,6 +1306,8 @@ fn cmd_garage(args: &[String]) -> ExitCode {
             // Vehicle-specific deep multi-cell / multi-block arrays (strictly read-only 0x21)
             match veh {
                 GarageVehicle::PriusPlus => {
+                    let _ =
+                        bus.set_isotp_pair(CanId::Standard(0x7E2), Some(CanId::Standard(0x7EA)));
                     if let Ok(reps) = bus.exchange(CanId::Standard(0x7E2), &[0x21, 0x81])
                         && let Some((_, p)) = reps
                             .into_iter()
@@ -1331,6 +1345,8 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                     }
                 }
                 GarageVehicle::LeafZe1 => {
+                    let _ =
+                        bus.set_isotp_pair(CanId::Standard(0x79B), Some(CanId::Standard(0x7BB)));
                     if let Ok(reps) = bus.exchange(CanId::Standard(0x79B), &[0x21, 0x01])
                         && let Some((_, p)) = reps
                             .into_iter()

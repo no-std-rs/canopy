@@ -94,6 +94,7 @@ const fn nibble(b: u8) -> Option<u8> {
 pub struct Elm327StreamBus<S> {
     stream: S,
     current_header: Option<CanId>,
+    current_rx_filter: Option<CanId>,
 }
 
 /// Host TCP ELM327 client.
@@ -109,7 +110,7 @@ impl TcpElm327Bus {
     pub fn connect(addr: &str) -> Result<Self, String> {
         let stream = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?;
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .map_err(|e| e.to_string())?;
         Self::init_stream(stream)
     }
@@ -155,8 +156,11 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
         let mut me = Self {
             stream,
             current_header: None,
+            current_rx_filter: None,
         };
-        for cmd in ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0"] {
+        for cmd in [
+            "ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATCAF1", "ATCFC1", "ATST64",
+        ] {
             me.send_raw(cmd)?;
         }
         Ok(me)
@@ -197,6 +201,57 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
         }
         self.current_header = Some(target);
         Ok(())
+    }
+
+    /// Configure explicit TX header, RX filter (`ATCRA`), and ISO-TP Flow Control (`ATFCSH`/`ATFCSD`/`ATFCSM1`)
+    /// so real ELM327/STN hardware handles multi-frame replies on non-standard CAN offsets (e.g. Nissan `0x79B -> 0x7BB`).
+    pub fn set_isotp_pair(&mut self, tx: CanId, rx: Option<CanId>) -> Result<(), String> {
+        let header_changed = self.current_header != Some(tx);
+        self.set_header(tx)?;
+        if self.current_rx_filter == rx && !header_changed {
+            return Ok(());
+        }
+        match rx {
+            Some(rx_id) => {
+                let cra = match rx_id {
+                    CanId::Standard(id) => format!("ATCRA{id:03X}"),
+                    CanId::Extended(id) => format!("ATCRA{id:08X}"),
+                };
+                let fcsh = match tx {
+                    CanId::Standard(id) => format!("ATFCSH{id:03X}"),
+                    CanId::Extended(id) => format!("ATFCSH{id:08X}"),
+                };
+                let _ = self.send_raw(&cra)?;
+                let _ = self.send_raw(&fcsh)?;
+                let _ = self.send_raw("ATFCSD300000")?;
+                let _ = self.send_raw("ATFCSM1")?;
+            }
+            None => {
+                if self.current_rx_filter.is_some() {
+                    let _ = self.send_raw("ATAR")?;
+                    let _ = self.send_raw("ATFCSM0")?;
+                }
+            }
+        }
+        self.current_rx_filter = rx;
+        Ok(())
+    }
+
+    /// Execute one OBD/UDS PDU over ELM327 with an explicit optional RX filter and return `(target, payload)` pairs.
+    pub fn exchange_pdu_with_rx(
+        &mut self,
+        target: CanId,
+        rx: Option<CanId>,
+        payload: &[u8],
+    ) -> Result<Vec<(CanId, Vec<u8>)>, String> {
+        self.set_isotp_pair(target, rx)?;
+        let mut hex = String::with_capacity(payload.len() * 2);
+        for &b in payload {
+            hex.push_str(&format!("{b:02X}"));
+        }
+        let raw = self.send_raw(&hex)?;
+        let pdus = parse_elm327_ath0_response(&raw);
+        Ok(pdus.into_iter().map(|p| (target, p)).collect())
     }
 
     /// Execute one OBD/UDS PDU over ELM327 and return `(target, payload)` pairs.

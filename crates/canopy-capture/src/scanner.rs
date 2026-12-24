@@ -24,6 +24,12 @@ pub enum ScanError {
 pub trait ReadOnlyBus {
     /// Send a validated read-only OBD-II or UDS PDU to `target` and return all `(response_id, payload)` replies.
     fn exchange(&mut self, target: CanId, payload: &[u8]) -> Result<Vec<(CanId, Vec<u8>)>, String>;
+
+    /// Optionally configure an explicit ISO-TP TX/RX CAN ID pair for physical ELM327/STN hardware
+    /// (required when an ECU uses a non-standard offset such as Nissan's `+0x20` `0x79B -> 0x7BB`).
+    fn set_isotp_pair(&mut self, _tx: CanId, _rx: Option<CanId>) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// ECU address entry supplied by a brand catalog / `canopy-db`.
@@ -133,6 +139,9 @@ impl<B: ReadOnlyBus> CanopyScanner<B> {
         let profile = brand_protocol_profile(brand);
         let mut ecus = Vec::new();
         for target in targets {
+            let _ = self
+                .bus
+                .set_isotp_pair(target.request_id, Some(target.response_id));
             let part_number = self.read_ascii_did(target.request_id, did::SPARE_PART_NUMBER)?;
             let sw_version = self.read_ascii_did(target.request_id, did::ECU_SOFTWARE_VERSION)?;
             let hw_version = self.read_ascii_did(target.request_id, did::ECU_HARDWARE_NUMBER)?;
