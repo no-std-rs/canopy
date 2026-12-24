@@ -1095,20 +1095,32 @@ fn build_nissan() -> VehicleEmulator {
     charger.uds_dids.insert(0x115D, vec![0x8F]); // VCM status byte
     charger
         .uds_dids
+        .insert(0x1202, 720_000u32.to_be_bytes().to_vec()); // Lifetime Ignition-ON: 2000.0 h (10s ticks)
+    charger
+        .uds_dids
         .insert(0x1203, 42u16.to_be_bytes().to_vec()); // Quick Charges (CHAdeMO): 42
     charger
         .uds_dids
         .insert(0x1205, 892u16.to_be_bytes().to_vec()); // L1/L2 AC Charges: 892
+    charger
+        .uds_dids
+        .insert(0x1210, 4_200_000u32.to_be_bytes().to_vec()); // Lifetime energy/usage accumulator
+    charger
+        .uds_dids
+        .insert(0x1211, 2_160_000u32.to_be_bytes().to_vec()); // Lifetime 12V-awake: 6000.0 h (10s ticks)
+    charger.uds_dids.insert(0x121A, 0u16.to_be_bytes().to_vec()); // VCM Vehicle Speed: 0.0 km/h
     charger.uds_dids.insert(0x1234, vec![0x02]); // Charger status
     charger.uds_dids.insert(0x1236, vec![0x00, 0x3D]); // Charger temp
     charger
         .uds_dids
         .insert(0x124E, vec![0x00, 0x72, 0x00, 0x98]); // VCM telemetry block (Leaf_2011_ZE0_Messages_VCM + LeafSpy)
-    charger.uds_dids.insert(0x1255, vec![0x00, 0x00]); // EVSE current
-    charger.uds_dids.insert(0x125C, vec![0x00, 0x00]); // VCM extended status (polled by LeafSpy Pro)
+    charger.uds_dids.insert(0x1255, vec![0x00, 0x00]); // Traction motor RPM: 0
+    charger.uds_dids.insert(0x125C, b"K7R20164\0\0".to_vec()); // VCM calibration/pairing ID (real ZE1)
     charger.uds_dids.insert(0x1261, vec![0x00]); // A/C est power
     charger.uds_dids.insert(0x1262, vec![0x00]); // PTC est power
     charger.uds_dids.insert(0x1304, vec![0x80, 0xFE]); // Power switch ON
+    charger.uds_dids.insert(0x1318, vec![0x08, 0xC8]); // ECO mode state
+    charger.uds_dids.insert(0x131A, vec![0x00, 0x14]); // e-Pedal mode state
     charger.uds_dids.insert(0x132A, vec![0x00, 0x60]); // VCM telemetry
     charger
         .uds_dids
@@ -1124,10 +1136,22 @@ fn build_nissan() -> VehicleEmulator {
         vin,
         vec![],
     );
-    inverter.uds_dids.insert(0x1121, vec![0x4C]); // Inverter temp (36 C)
+    inverter.uds_dids.insert(0x1121, vec![0x4C]); // Inverter board temp (36 C)
+    inverter.uds_dids.insert(0x1122, vec![0x7B]); // Inverter board lifetime max (83 C)
+    inverter.uds_dids.insert(0x1123, vec![0x1C]); // Inverter board lifetime min (-12 C)
     inverter.uds_dids.insert(0x1125, vec![0x48]); // Motor stator temp (32 C)
+    inverter.uds_dids.insert(0x1129, vec![0x35]); // IGBT live temp (13 C)
+    inverter.uds_dids.insert(0x112A, vec![0x65]); // IGBT lifetime max (61 C)
+    inverter.uds_dids.insert(0x112B, vec![0x1B]); // IGBT lifetime min (-13 C)
+    inverter.uds_dids.insert(0x112D, vec![0x58]); // Motor stator temp live (48 C)
+    inverter.uds_dids.insert(0x112E, vec![0x9E]); // Motor stator lifetime peak (118 C)
+    inverter.uds_dids.insert(0x112F, vec![0x55]); // Motor stator secondary temp (45 C)
     inverter.uds_dids.insert(0x1131, vec![0x4A]); // IGBT temp (34 C)
-    inverter.uds_dids.insert(0x1225, vec![0x00, 0x00]); // Motor RPM / torque
+    inverter
+        .uds_dids
+        .insert(0x1222, 754u16.to_be_bytes().to_vec()); // HV DC-Link Voltage: 377.0 V (raw / 2)
+    inverter.uds_dids.insert(0x1225, vec![0x00, 0x00]); // Motor torque / phase
+    inverter.uds_dids.insert(0x122A, vec![0x00, 0x00]); // Motor RPM
 
     let mut abs = std_ecu(
         "ABS",
@@ -1139,8 +1163,17 @@ fn build_nissan() -> VehicleEmulator {
         vin,
         vec![],
     );
+    abs.uds_dids.insert(0x1102, vec![0]); // FL integer km/h
+    abs.uds_dids.insert(0x1103, vec![0]); // FR integer km/h
+    abs.uds_dids.insert(0x1104, vec![0]); // RL integer km/h
+    abs.uds_dids.insert(0x1105, vec![0]); // RR integer km/h
+    abs.uds_dids.insert(0x1118, vec![0xB7]); // ABS supply voltage (~14.3 V)
     abs.uds_dids.insert(0x1208, 0u16.to_be_bytes().to_vec()); // Steering angle 0.0 deg
     abs.uds_dids.insert(0x1209, 0u16.to_be_bytes().to_vec()); // Brake MC pressure
+    abs.uds_dids.insert(0x120C, 0u16.to_be_bytes().to_vec()); // FL wheel speed (raw / 200 km/h)
+    abs.uds_dids.insert(0x120D, 0u16.to_be_bytes().to_vec()); // FR wheel speed
+    abs.uds_dids.insert(0x120E, 0u16.to_be_bytes().to_vec()); // RL wheel speed
+    abs.uds_dids.insert(0x120F, 0u16.to_be_bytes().to_vec()); // RR wheel speed
 
     let mut meter = std_ecu(
         "METER",
@@ -1152,11 +1185,13 @@ fn build_nissan() -> VehicleEmulator {
         vin,
         vec![],
     );
+    meter.uds_dids.insert(0x0E00, 0u16.to_be_bytes().to_vec()); // Cluster speed (raw / 100 km/h)
     meter.uds_dids.insert(0x0E01, vec![0x00, 0xFC, 0x58]); // Odometer: 64,600 km
     meter.uds_dids.insert(0x0E25, vec![145]); // TPMS FR: 249.9 kPa (~2.50 bar)
     meter.uds_dids.insert(0x0E26, vec![144]); // TPMS FL: 248.2 kPa (~2.48 bar)
     meter.uds_dids.insert(0x0E27, vec![146]); // TPMS RR: 251.7 kPa (~2.52 bar)
     meter.uds_dids.insert(0x0E28, vec![145]); // TPMS RL: 249.9 kPa (~2.50 bar)
+    meter.uds_dids.insert(0x0E2E, 240u16.to_be_bytes().to_vec()); // Estimated range remaining: 240 km
     meter.uds_dids.insert(0xF012, vec![0x01, 0x00]); // Meter display config
     let mut soc_dash = vec![0u8; 15];
     soc_dash[14] = 77; // Dash SOC 77% (at bit offset 112 = byte 14)
@@ -1176,7 +1211,13 @@ fn build_nissan() -> VehicleEmulator {
     tcu.uds_dids.insert(0x0202, vec![145]); // FR 36.25 psi
     tcu.uds_dids.insert(0x0203, vec![146]); // RR 36.5 psi
     tcu.uds_dids.insert(0x0204, vec![145]); // RL 36.25 psi
-    tcu.uds_dids.insert(0x1510, vec![0x00, 0x00]); // TCU status/version (NISSAN_CMD.CVD + LeafSpy)
+    tcu.uds_dids.insert(
+        0x1510,
+        vec![
+            0x0D, 0x00, 0x00, 0x01, 0x0D, 0x00, 0x00, 0x02, 0x0D, 0x00, 0x00, 0x03, 0x0D, 0x00,
+            0x00, 0x04,
+        ],
+    ); // 4x4-byte TPMS sensor IDs (real ZE1 format, synthetic IDs)
 
     let mut radar = std_ecu(
         "RADAR",
@@ -1188,10 +1229,15 @@ fn build_nissan() -> VehicleEmulator {
         vin,
         vec![],
     );
+    radar.uds_dids.insert(0x0100, vec![0]); // Ego speed (km/h)
     radar.uds_dids.insert(0x0101, 0u16.to_be_bytes().to_vec()); // Yaw rate 0.0 deg/s
+    for did in [0x0103u16, 0x0104, 0x0105, 0x0106] {
+        radar.uds_dids.insert(did, 0u16.to_be_bytes().to_vec()); // 4-wheel speeds (raw / 200 km/h)
+    }
     radar
         .uds_dids
         .insert(0x0107, 1200u16.to_be_bytes().to_vec()); // Radar distance 120.0 m
+    radar.uds_dids.insert(0x0108, 0i16.to_be_bytes().to_vec()); // Target relative speed 0.0 m/s
     radar.uds_dids.insert(0x0110, 0u16.to_be_bytes().to_vec()); // Steering angle 0.0 deg
 
     let ecus = vec![
@@ -1271,18 +1317,8 @@ fn build_nissan() -> VehicleEmulator {
             vin,
             vec![],
         ),
-        std_ecu(
-            "IPDM",
-            "Intelligent Power Distribution Module (E/R)",
-            "body",
-            hs,
-            0x746,
-            0x783,
-            vin,
-            vec![],
-        ),
         tcu,
-        // Real-car EPS & ADAS ECUs verified against commaai/opendbc (MIT)
+        // Real-hardware-verified 29-ECU Leaf ZE1 topology (live census 0x700..0x7DF)
         std_ecu(
             "EPS",
             "Electric Power Steering ECU",
@@ -1295,7 +1331,7 @@ fn build_nissan() -> VehicleEmulator {
         ),
         std_ecu(
             "ADAS_CAM",
-            "ProPILOT Forward Camera",
+            "ProPILOT Forward Lane Camera",
             "adas",
             hs,
             0x707,
@@ -1304,10 +1340,9 @@ fn build_nissan() -> VehicleEmulator {
             vec![],
         ),
         radar,
-        // Additional real 2019 Leaf ZE1 ECUs verified against leaf_can_bus_messages & 2019_ZE1 LeafSpy capture
         std_ecu(
-            "EPKB",
-            "Electric Parking Brake Control Unit",
+            "E_ACT",
+            "Electric Driven Intelligent Brake Booster (E-ACT)",
             "chassis",
             hs,
             0x70C,
@@ -1316,9 +1351,9 @@ fn build_nissan() -> VehicleEmulator {
             vec![],
         ),
         std_ecu(
-            "BRAKE",
-            "Electric Driven Intelligent Brake",
-            "chassis",
+            "STRG_INT",
+            "Steering / Driver Assist Interface",
+            "adas",
             hs,
             0x70E,
             0x70F,
@@ -1326,8 +1361,8 @@ fn build_nissan() -> VehicleEmulator {
             vec![],
         ),
         std_ecu(
-            "SONAR",
-            "Parking Sonar / Clearance Sensor",
+            "BSW_L",
+            "Rear Blind-Spot Radar Left (BSW/RCTA)",
             "adas",
             hs,
             0x73D,
@@ -1336,12 +1371,52 @@ fn build_nissan() -> VehicleEmulator {
             vec![],
         ),
         std_ecu(
-            "TCU_NAV",
-            "Telematics Control Unit (EV Connect)",
-            "infotainment",
+            "BSW_R",
+            "Rear Blind-Spot Radar Right (BSW/RCTA)",
+            "adas",
             hs,
-            0x746,
-            0x783,
+            0x7D4,
+            0x7D5,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "PROPILOT",
+            "ProPILOT / ICC ADAS Master Controller",
+            "adas",
+            hs,
+            0x7CA,
+            0x7DA,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SONAR_L",
+            "Ultrasonic Corner Sonar Sensor Left",
+            "adas",
+            hs,
+            0x71D,
+            0x72D,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SONAR_R",
+            "Ultrasonic Corner Sonar Sensor Right",
+            "adas",
+            hs,
+            0x71E,
+            0x72E,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "SONAR_C",
+            "Parking Sonar / Clearance Controller",
+            "adas",
+            hs,
+            0x75D,
+            0x77D,
             vin,
             vec![],
         ),
@@ -1356,9 +1431,9 @@ fn build_nissan() -> VehicleEmulator {
             vec![],
         ),
         std_ecu(
-            "BSM_L",
-            "Blind Spot Warning Radar Left",
-            "adas",
+            "CGW",
+            "Central CAN Gateway (OBD/CAR-CAN/EV-CAN)",
+            "electrical",
             hs,
             0x74E,
             0x76E,
@@ -1376,9 +1451,9 @@ fn build_nissan() -> VehicleEmulator {
             vec![],
         ),
         std_ecu(
-            "ICC",
-            "Intelligent Cruise Control / ADAS",
-            "adas",
+            "E_PKB",
+            "Electric Parking Brake Control Unit",
+            "chassis",
             hs,
             0x755,
             0x775,
@@ -1386,28 +1461,8 @@ fn build_nissan() -> VehicleEmulator {
             vec![],
         ),
         std_ecu(
-            "BSM_R",
-            "Blind Spot Warning Radar Right",
-            "adas",
-            hs,
-            0x75D,
-            0x77D,
-            vin,
-            vec![],
-        ),
-        std_ecu(
-            "OBC",
-            "On-Board AC Charger Controller",
-            "hybrid",
-            hs,
-            0x792,
-            0x793,
-            vin,
-            vec![],
-        ),
-        std_ecu(
-            "PDM",
-            "Power Delivery Module",
+            "HV_SEC",
+            "Secondary BMS Black-Box / Freeze-Frame Channel",
             "hybrid",
             hs,
             0x796,
@@ -1416,8 +1471,8 @@ fn build_nissan() -> VehicleEmulator {
             vec![],
         ),
         std_ecu(
-            "SHIFT",
-            "Electric Shift Control Module",
+            "E_SHIFT",
+            "Shift-by-Wire Electric Shift Control Module",
             "powertrain",
             hs,
             0x79D,
@@ -1427,7 +1482,7 @@ fn build_nissan() -> VehicleEmulator {
         ),
         std_ecu(
             "AVM",
-            "Around View Monitor Camera ECU",
+            "Around View Monitor 360 Camera ECU",
             "adas",
             hs,
             0x7B7,
@@ -1539,13 +1594,33 @@ fn build_nissan() -> VehicleEmulator {
         // 0x21 0x06: 24-byte cell balancing shunt states (2 bits/cell * 96 cells, verified against 2019 ZE1 capture)
         lbc_ecu.kwp_locals.insert(0x06, alloc::vec![0u8; 24]);
 
-        // 0x21 0x61: 329-byte ZE1 SOH block (SOH = [2..4] / 100.0 -> 8945 = 89.45%)
+        // 0x21 0x61: 329-byte ZE1 SOH + OCV table block (Hx=[0..2], SOH=[2..4] / 100.0 -> 89.45%)
         let mut p61 = alloc::vec![0u8; 329];
-        p61[2] = (8945u16 >> 8) as u8;
-        p61[3] = (8945u16 & 0xFF) as u8;
+        p61[0..2].copy_from_slice(&9150u16.to_be_bytes());
+        p61[2..4].copy_from_slice(&8945u16.to_be_bytes());
         lbc_ecu.kwp_locals.insert(0x61, p61);
-        lbc_ecu.kwp_locals.insert(0x62, alloc::vec![0u8; 16]);
-        lbc_ecu.kwp_locals.insert(0x90, vin.as_bytes().to_vec());
+        // 0x21 0x62: 118-byte lifetime charge & thermal/SOC histogram (real ZE1 layout)
+        let mut p62 = alloc::vec![0u8; 118];
+        p62[0..2].copy_from_slice(&892u16.to_be_bytes()); // L1/L2 AC charges
+        p62[2..4].copy_from_slice(&42u16.to_be_bytes()); // Quick charges
+        lbc_ecu.kwp_locals.insert(0x62, p62);
+        // 0x21 0x65: 378-byte internal BMS anti-rollback odometer (off 16..20) + lifetime current histogram
+        let mut p65 = alloc::vec![0u8; 378];
+        p65[16..20].copy_from_slice(&64_600u32.to_be_bytes()); // Matches synthetic Meter 0x0E01 odometer
+        lbc_ecu.kwp_locals.insert(0x65, p65);
+        lbc_ecu.kwp_locals.insert(0x90, b"K7R20164".to_vec());
+    }
+    if let Some(hv_sec) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "HV_SEC") {
+        // 0x796->0x7B6 secondary BMS black-box channel (96 cells in 21 02 + 1540B event slot 21 13)
+        hv_sec
+            .kwp_locals
+            .insert(0x01, 14_250u16.to_be_bytes().to_vec());
+        let mut s02 = alloc::vec![0u8; 196];
+        for c in 0..96usize {
+            let mv: u16 = 3920 + ((c * 7) % 15) as u16;
+            s02[c * 2..c * 2 + 2].copy_from_slice(&mv.to_be_bytes());
+        }
+        hv_sec.kwp_locals.insert(0x02, s02);
     }
     if let Some(inv_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "INVERTER") {
         inv_ecu.kwp_locals.insert(0x01, alloc::vec![0u8; 12]);

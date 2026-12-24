@@ -88,6 +88,7 @@ pub enum FormulaKind {
     LinearI16Be = 2,
     Bitfield = 3,
     LinearU24Be = 4,
+    LinearU32Be = 5,
 }
 
 impl FormulaKind {
@@ -98,6 +99,7 @@ impl FormulaKind {
             2 => Some(Self::LinearI16Be),
             3 => Some(Self::Bitfield),
             4 => Some(Self::LinearU24Be),
+            5 => Some(Self::LinearU32Be),
             _ => None,
         }
     }
@@ -140,6 +142,13 @@ impl FormulaRecord {
                 let b1 = *raw.get(off + 1)? as u32;
                 let b2 = *raw.get(off + 2)? as u32;
                 ((b0 << 16) | (b1 << 8) | b2) as i64
+            }
+            FormulaKind::LinearU32Be => {
+                let b0 = *raw.get(off)?;
+                let b1 = *raw.get(off + 1)?;
+                let b2 = *raw.get(off + 2)?;
+                let b3 = *raw.get(off + 3)?;
+                u32::from_be_bytes([b0, b1, b2, b3]) as i64
             }
         };
         let den = if self.scale_den == 0 {

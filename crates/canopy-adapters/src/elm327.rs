@@ -788,7 +788,8 @@ mod tests {
         }
         assert!(leaf.handle_line("0322124E").contains("79A0762124E00720098"));
         assert!(leaf.handle_line("ATSH758").contains("OK"));
-        assert!(leaf.handle_line("03221510").contains("778056215100000"));
+        // Real ZE1 TCU 0x22 0x1510 returns 4x4-byte TPMS sensor IDs (19-byte ISO-TP multi-frame: 10 13 62 15 10 ...)
+        assert!(leaf.handle_line("03221510").contains("77810136215100D0000"));
         assert!(leaf.handle_line("ATCRA385").contains("OK"));
         assert!(leaf.handle_line("ATMA").contains("385000090919291FC00"));
         assert_eq!(leaf.vehicle.discrepancies.len(), 0);
