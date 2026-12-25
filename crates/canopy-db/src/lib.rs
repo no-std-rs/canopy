@@ -32,8 +32,10 @@ pub use customize::{
     toyota_a8_supports_bitfield, toyota_compress_for_a8_mask, toyota_expand_for_a8_mask,
 };
 pub use garage::{
-    GARAGE_PASSIVE_SIGNALS, GARAGE_SIGNALS, GarageSignalSpec, GarageVehicle, JlrCcfReassembler,
-    PassiveCanSignalSpec, SignalRequest, garage_passive_signals_for, garage_signals_for,
+    GARAGE_PASSIVE_SIGNALS, GARAGE_SIGNALS, GarageSignalSpec, GarageVehicle, JlrCcfBlock,
+    JlrCcfDecoded, JlrCcfEnumVal, JlrCcfFieldSpec, JlrCcfReassembler, L319_CCF_FIELDS,
+    PassiveCanSignalSpec, SignalRequest, decode_l319_ccf_field, garage_passive_signals_for,
+    garage_signals_for,
 };
 pub use options::{FEATURE_OPTIONS, FeatureOptionSpec, OptionStorage, options_for_brand};
 pub use profiles::{BrandProtocolProfile, brand_protocol_profile};

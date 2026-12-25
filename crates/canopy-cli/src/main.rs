@@ -12,10 +12,11 @@ use canopy_adapters::{
 };
 use canopy_capture::{CanopyScanner, ReadOnlyBus, diff_snapshots, scanner::EcuTarget};
 use canopy_db::{
-    FormulaKind, FormulaRecord, GarageVehicle, JlrCcfReassembler, KnowledgeDb, KnowledgeDbBuilder,
-    OptionStorage, SERVICE_WORKFLOWS, SignalRequest, classify_dtc_subsystem, decode_mode01_pid_f32,
-    did_flags, garage_passive_signals_for, garage_signals_for, lookup_mode01_pid,
-    lookup_standard_dtc, options_for_brand,
+    FormulaKind, FormulaRecord, GarageVehicle, JlrCcfDecoded, JlrCcfReassembler, KnowledgeDb,
+    KnowledgeDbBuilder, L319_CCF_FIELDS, OptionStorage, SERVICE_WORKFLOWS, SignalRequest,
+    classify_dtc_subsystem, decode_l319_ccf_field, decode_mode01_pid_f32, did_flags,
+    garage_passive_signals_for, garage_signals_for, lookup_mode01_pid, lookup_standard_dtc,
+    options_for_brand,
 };
 use canopy_emu::{DiscrepancyKind, EmulatorMode, VehicleEmulator, build_brand_vehicle};
 use canopy_proto::{Brand, CanFrame, CanId, LinkProtocol};
@@ -1226,6 +1227,7 @@ fn cmd_garage(args: &[String]) -> ExitCode {
 
     let mut elm_tcp: Option<String> = None;
     let mut elm_serial: Option<String> = None;
+    let mut ccf_out: Option<PathBuf> = None;
     let mut baud: u32 = 115_200;
     let mut as_json = false;
     let mut i = 1;
@@ -1235,6 +1237,9 @@ fn cmd_garage(args: &[String]) -> ExitCode {
             i += 2;
         } else if args[i] == "--elm-serial" && i + 1 < args.len() {
             elm_serial = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--ccf-out" && i + 1 < args.len() {
+            ccf_out = Some(PathBuf::from(&args[i + 1]));
             i += 2;
         } else if args[i] == "--baud" && i + 1 < args.len() {
             baud = args[i + 1].parse().unwrap_or(115_200);
@@ -1411,6 +1416,84 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                         "LR4 Dual-Bus Topology: {} ECUs (HS-CAN 500k + MS-CAN 125k)",
                         ecu_count
                     ));
+                    // Strictly read-only OEM UDS CCF read:
+                    // 1) BCM (0x726) 22 E3 0E -> 448B (196B Main + 252B EUCD)
+                    // 2) GWM (0x716) 22 E3 0E -> 448B (MY14+)
+                    // 3) ECM (0x7E0) 22 E5 21 (196B Main) + 22 E6 21 (252B EUCD)
+                    let mut ccf_src: Option<(&'static str, Vec<u8>, Vec<u8>)> = None;
+                    for (name, tx, rx) in [
+                        ("BCM 0x726 22E30E", 0x726u16, 0x72Eu16),
+                        ("GWM 0x716 22E30E", 0x716u16, 0x71Eu16),
+                    ] {
+                        if bus
+                            .set_isotp_pair(CanId::Standard(tx), Some(CanId::Standard(rx)))
+                            .is_ok()
+                            && let Ok(reps) = bus.exchange(CanId::Standard(tx), &[0x22, 0xE3, 0x0E])
+                            && let Some((_, p)) = reps.into_iter().find(|(_, p)| {
+                                p.len() >= 199 && p[0] == 0x62 && p[1] == 0xE3 && p[2] == 0x0E
+                            })
+                        {
+                            ccf_src = Some((name, p[3..].to_vec(), Vec::new()));
+                            break;
+                        }
+                    }
+                    if ccf_src.is_none()
+                        && bus
+                            .set_isotp_pair(CanId::Standard(0x7E0), Some(CanId::Standard(0x7E8)))
+                            .is_ok()
+                        && let Ok(reps) = bus.exchange(CanId::Standard(0x7E0), &[0x22, 0xE5, 0x21])
+                        && let Some((_, p)) = reps.into_iter().find(|(_, p)| {
+                            p.len() >= 199 && p[0] == 0x62 && p[1] == 0xE5 && p[2] == 0x21
+                        })
+                    {
+                        let main_b = p[3..].to_vec();
+                        let eucd_b = bus
+                            .exchange(CanId::Standard(0x7E0), &[0x22, 0xE6, 0x21])
+                            .ok()
+                            .and_then(|rs| {
+                                rs.into_iter().find_map(|(_, ep)| {
+                                    (ep.len() >= 255
+                                        && ep[0] == 0x62
+                                        && ep[1] == 0xE6
+                                        && ep[2] == 0x21)
+                                        .then(|| ep[3..].to_vec())
+                                })
+                            })
+                            .unwrap_or_default();
+                        ccf_src = Some(("ECM 0x7E0 22E521/E621", main_b, eucd_b));
+                    }
+                    if let Some((src_lbl, main_b, eucd_b)) = ccf_src {
+                        let total_len = main_b.len() + eucd_b.len();
+                        extras.push(format!("L319 CCF Read ({src_lbl}): {total_len} bytes"));
+                        for field in L319_CCF_FIELDS {
+                            if let Some(dec) = decode_l319_ccf_field(field, &main_b, &eucd_b) {
+                                let val_s = match dec {
+                                    JlrCcfDecoded::Ascii(s) => s.to_string(),
+                                    JlrCcfDecoded::Enum { raw, label } => {
+                                        format!("{label} (0x{raw:02X})")
+                                    }
+                                    JlrCcfDecoded::Raw(raw) => format!("0x{raw:02X}"),
+                                };
+                                extras.push(format!("  CCF {}: {}", field.label, val_s));
+                            }
+                        }
+                        if let Some(ref out_p) = ccf_out {
+                            let mut combined = main_b;
+                            combined.extend_from_slice(&eucd_b);
+                            let doc = format!(
+                                "{{\"vehicle\":\"lr4\",\"source\":\"{src_lbl}\",\"len\":{},\"hex\":\"{}\"}}",
+                                combined.len(),
+                                bytes_to_hex(&combined)
+                            );
+                            if let Some(parent) = out_p.parent()
+                                && !parent.as_os_str().is_empty()
+                            {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::write(out_p, doc);
+                            extras.push(format!("Saved CCF backup to {}", out_p.display()));
+                        }
+                    }
                 }
             }
             Ok((decoded, extras))
@@ -1600,12 +1683,14 @@ fn cmd_discover(args: &[String]) -> ExitCode {
         did_candidates.insert(d);
     }
     for d in [
-        0xDE02u16, 0xD100, 0xDD01, 0xDD09, 0xFD2A, 0x61BB, 0x033E, 0x03E6, 0x03F2, 0x1E8A, 0x2B12,
-        0x3B01, 0x3B03, 0x3B04, 0x3B05, 0x3B06, 0x3B07, 0x3B3C, 0x3B71, 0x3B72, 0x2076, 0x2077,
-        0x2078, 0x2079, 0x207A, 0x2A0A, 0x2A0B, 0x2A0C, 0x2A0D, 0x0101, 0x0103, 0x0107, 0x0110,
-        0x0181, 0x1002, 0x1041, 0x1046, 0x0201, 0x0202, 0x0203, 0x0204, 0x0E01, 0x0E25, 0x0E26,
-        0x0E27, 0x0E28, 0x0E2D, 0x1103, 0x1151, 0x1152, 0x1183, 0x1201, 0x1203, 0x1205, 0x1208,
-        0x1209,
+        0xE30Eu16, 0xE521, 0xE621, 0xDE02, 0xD100, 0xD111, 0xD11C, 0xDD01, 0xDD09, 0xFD2A, 0x61BB,
+        0x033E, 0x0373, 0x0397, 0x03E6, 0x03F2, 0x03F3, 0x042C, 0x1310, 0x1313, 0x1E69, 0x1E8A,
+        0x1FDC, 0x1FD0, 0x2B06, 0x2B07, 0x2B08, 0x2B09, 0x2B12, 0x3302, 0x3B01, 0x3B03, 0x3B04,
+        0x3B05, 0x3B06, 0x3B07, 0x3B3C, 0x3B4D, 0x3B70, 0x3B71, 0x3B72, 0x3B73, 0x4020, 0x4027,
+        0x4028, 0x4029, 0x402A, 0x402B, 0x4035, 0x4127, 0xA494, 0x2076, 0x2077, 0x2078, 0x2079,
+        0x207A, 0x2A0A, 0x2A0B, 0x2A0C, 0x2A0D, 0x0101, 0x0103, 0x0107, 0x0110, 0x0181, 0x1002,
+        0x1041, 0x1046, 0x0201, 0x0202, 0x0203, 0x0204, 0x0E01, 0x0E25, 0x0E26, 0x0E27, 0x0E28,
+        0x0E2D, 0x1103, 0x1151, 0x1152, 0x1183, 0x1201, 0x1203, 0x1205, 0x1208, 0x1209,
     ] {
         did_candidates.insert(d);
     }
@@ -2338,6 +2423,18 @@ fn cmd_sniff(args: &[String]) -> ExitCode {
             "JLR Passive CCF (CAN 0x{can_id:03X}): {lines} lines ({} bytes, contiguous={contiguous})",
             bytes.len()
         ));
+        if veh == GarageVehicle::Lr4 && contiguous {
+            for field in L319_CCF_FIELDS {
+                if let Some(dec) = decode_l319_ccf_field(field, bytes, &[]) {
+                    let val_s = match dec {
+                        JlrCcfDecoded::Ascii(s) => s.to_string(),
+                        JlrCcfDecoded::Enum { raw, label } => format!("{label} (0x{raw:02X})"),
+                        JlrCcfDecoded::Raw(raw) => format!("0x{raw:02X}"),
+                    };
+                    extras.push(format!("  CCF {}: {}", field.label, val_s));
+                }
+            }
+        }
         if let Some(ref out_p) = ccf_out {
             let doc = format!(
                 "{{\"vehicle\":\"{}\",\"can_id\":\"0x{can_id:03X}\",\"lines\":{lines},\"contiguous\":{contiguous},\"len\":{},\"hex\":\"{}\"}}",

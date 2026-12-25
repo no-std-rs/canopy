@@ -204,9 +204,37 @@ fn build_jlr_lr4() -> VehicleEmulator {
     let hs = LinkConfig::STANDARD_HS_CAN_500K;
     let ms = LinkConfig::MS_CAN_125K;
 
+    // Build authentic 448-byte L319 Discovery 4 CCF (196B Main + 252B EUCD)
+    let mut ccf = vec![0u8; 448];
+    ccf[2] = 0x17; // MY2012
+    ccf[3..20].copy_from_slice(vin.as_bytes());
+    ccf[20] = 0x02; // Automatic Transmission
+    ccf[26] = 0x10 | 0x02; // Diesel V6 + Turbocharged
+    ccf[33] = 0x10; // Rear Locking E-Diff fitted
+    ccf[34] = 0x04 | 0x08; // 4-Corner Air Suspension + Terrain Response
+    ccf[36] = 0x01; // TPMS fitted
+    ccf[37] = 0x01; // LHD
+    ccf[76] = 0x01; // DAB fitted
+    ccf[176] = 0x40; // 8-Speed ZF 8HP70
+    ccf[184] = 0x40; // Standard Cruise Control
+    // EUCD block (offset +196)
+    ccf[196 + 13] = 0x03; // Bi-Xenon Auto Level
+    ccf[196 + 20] = 0x02; // Keyless Entry & Start
+    ccf[196 + 21] = 0x02; // Fuel-Fired Heater (FFH Booster)
+    ccf[196 + 36] = 0x01; // No BSM
+    ccf[196 + 58] = 0x03; // Front & Rear Park Aid
+    ccf[196 + 63] = 0x02; // Rear A/C
+    ccf[196 + 85] = 0x02; // Memory Seats
+    ccf[196 + 98] = 0x02; // Surround Cameras (IPMB)
+    ccf[196 + 118] = 0x04; // Premium Audio (Harman/Kardon)
+    ccf[196 + 126] = 0x02; // Navigation Europe
+    ccf[196 + 156] = 0x04; // Bluetooth Handsfree + Audio Streaming
+    ccf[196 + 206] = 0x02; // Front Parking Camera
+    ccf[196 + 219] = 0x04; // Left & Right Side Cameras
+
     let mut ecm = std_ecu(
         "ECM",
-        "Engine Control Module (508PN V8 5.0)",
+        "Engine Control Module (3.0 SDV6 / 5.0 V8)",
         "powertrain",
         hs,
         0x7E0,
@@ -218,17 +246,25 @@ fn build_jlr_lr4() -> VehicleEmulator {
     ecm.mode01_pids = default_engine_pids(640, 92, 0, 14250);
     ecm.mode01_pids.insert(0x23, 350u16.to_be_bytes().to_vec()); // Fuel rail gauge pressure: 3500 kPa (raw * 10)
     ecm.mode01_pids.insert(0x2F, vec![178]); // Fuel tank level: ~69.8% (178 * 100 / 255)
-    ecm.uds_dids.insert(0xD100, vec![0x02, 0x80]); // Oil pressure / engine telemetry sample
-    // Authentic LR4 ECM live telemetry DIDs (cross-validated against OBDb LR4 + live app traces)
-    ecm.uds_dids.insert(0x033E, 3500u16.to_be_bytes().to_vec()); // Fuel rail pressure: 3500 kPa
+    ecm.uds_dids.insert(0xD100, vec![0x02, 0x80]);
+    // Authentic L319 OEM ECM live telemetry DIDs
+    ecm.uds_dids.insert(0xF423, 350u16.to_be_bytes().to_vec()); // Fuel rail pressure: 3,500 kPa (raw * 10, matches Mode 01 PID 0x23)
+    ecm.uds_dids.insert(0xF405, vec![130]); // Coolant temp: 90 C (130 - 40)
+    ecm.uds_dids.insert(0x033E, 13200u16.to_be_bytes().to_vec()); // Boost abs pressure: ~100.7 kPa (raw * 125 / 16384)
     ecm.uds_dids.insert(0x03E6, vec![68]); // Measured electronic oil level: 68 mm (OK)
     ecm.uds_dids.insert(0x03F2, vec![78]); // Engine oil volume (~7.8 L)
-    ecm.uds_dids.insert(0x03F3, vec![130]); // Engine oil temp: 90 C (130 - 40)
+    ecm.uds_dids.insert(0x03F3, vec![130]); // Sump oil temp: 90 C (130 - 40)
     ecm.uds_dids.insert(0x1310, 13000u16.to_be_bytes().to_vec()); // Estimated oil temp: 90.0 C (13000 / 100 - 40)
+    ecm.uds_dids.insert(0x1313, vec![130]); // Engine oil temp MY12+: 90 C (130 - 40)
+    ecm.uds_dids.insert(0x0373, vec![0x01, 0x90, 0x01, 0x86]); // DPF diff pressure B1=3.20 kPa, B2=3.12 kPa (raw * 0.008)
+    ecm.uds_dids.insert(0x042C, 18350u16.to_be_bytes().to_vec()); // DPF soot concentration: ~28.0%
+    ecm.uds_dids.insert(0x0397, vec![68, 66]); // Exhaust gas temp pre-DPF: S1=272 C, S2=264 C (raw * 4)
+    ecm.uds_dids.insert(0xE521, ccf[..196].to_vec()); // Main CCF backup block (196 bytes)
+    ecm.uds_dids.insert(0xE621, ccf[196..].to_vec()); // EUCD CCF backup block (252 bytes)
 
     let mut tcm = std_ecu(
         "TCM",
-        "Transmission Control Module (ZF 6HP28)",
+        "Transmission Control Module (ZF 6HP28 / 8HP70)",
         "powertrain",
         hs,
         0x7E1,
@@ -242,10 +278,13 @@ fn build_jlr_lr4() -> VehicleEmulator {
     tcm.mode01_pids.insert(0x0D, vec![0]);
     tcm.uds_dids.insert(0x1E12, vec![0x00]); // Gear commanded: Park
     tcm.uds_dids.insert(0x1E1F, vec![0x00]); // Gear engaged: Park
-    tcm.uds_dids.insert(0x1E69, vec![110]); // Gearbox oil temp: 70 C (110 - 40, OBDb LR4 + Car Scanner)
+    tcm.uds_dids.insert(0x1E69, vec![110]); // Gearbox oil temp (6HP): 70 C (110 - 40)
+    tcm.uds_dids.insert(0x1FDC, vec![110]); // Gearbox oil temp (8HP): 70 C (110 - 40)
+    tcm.uds_dids.insert(0x1FD0, vec![0x00]); // Current gear: 0 (Park/Neutral)
+    tcm.uds_dids.insert(0x1FE0, vec![37]); // Current engine torque: 48 Nm ((37 - 25) * 4)
     tcm.uds_dids.insert(0x1F12, vec![55]); // Torque converter temp: 70 C (55 * 2 - 40)
 
-    // Air Suspension / RLM: MY10+ Discovery 4 L319 uses 0x7D3 -> 0x7DB (verified against OBDb LR4 + live traces)
+    // Air Suspension / RLM: MY10+ Discovery 4 L319 uses 0x7D3 -> 0x7DB (OEM SDD verified)
     let mut rlm = std_ecu(
         "RLM",
         "Ride Level Control Module (Air Suspension)",
@@ -256,24 +295,28 @@ fn build_jlr_lr4() -> VehicleEmulator {
         vin,
         vec![],
     );
-    rlm.uds_dids.insert(0x2B12, 185u16.to_be_bytes().to_vec()); // Ride height: 185 mm (Normal)
-    rlm.uds_dids.insert(0x3B01, vec![0x00, 0x00, 0x01, 0x00]); // Normal ride height state (256)
-    rlm.uds_dids.insert(0x3B03, vec![0x00, 215]); // FR air spring: 43.0 psi (215 / 5)
-    rlm.uds_dids.insert(0x3B04, vec![0x00, 212]); // FL air spring: 42.4 psi (212 / 5)
-    rlm.uds_dids.insert(0x3B05, vec![0x00, 225]); // RR air spring: 45.0 psi (225 / 5)
-    rlm.uds_dids.insert(0x3B06, vec![0x00, 224]); // RL air spring: 44.8 psi (224 / 5)
-    rlm.uds_dids.insert(0x3B07, 42u16.to_be_bytes().to_vec()); // Air compressor temp/status
+    rlm.uds_dids.insert(0x3B01, vec![0x00, 0x00, 0x01, 0x00]); // Normal ride height state
+    // Corner heights: raw - 200 mm (normal ride height ~0..+5 mm relative to target datum)
+    rlm.uds_dids.insert(0x3B03, 202u16.to_be_bytes().to_vec()); // FL corner height: +2 mm
+    rlm.uds_dids.insert(0x3B04, 201u16.to_be_bytes().to_vec()); // FR corner height: +1 mm
+    rlm.uds_dids.insert(0x3B05, 199u16.to_be_bytes().to_vec()); // RL corner height: -1 mm
+    rlm.uds_dids.insert(0x3B06, 200u16.to_be_bytes().to_vec()); // RR corner height: 0 mm
+    rlm.uds_dids.insert(0x3B07, 1340u16.to_be_bytes().to_vec()); // Gallery pressure: 1340 kPa (13.4 bar)
+    rlm.uds_dids.insert(0xD11C, vec![86]); // Compressor motor temperature: 46 C (86 - 40)
     rlm.uds_dids.insert(0x3B3C, vec![0x01]); // Height mode: Normal
-    rlm.uds_dids.insert(0x3B71, vec![185]); // Front ride height (mm)
-    rlm.uds_dids.insert(0x3B72, vec![190]); // Rear ride height (mm)
-    rlm.uds_dids.insert(0xD11A, vec![0x00]); // RLM status byte (OBDb LR4 + Car Scanner)
-    // Legacy L319/L322 RLM alias (0x747 -> 0x74F) kept for backwards compatibility with older tools
+    rlm.uds_dids.insert(0x3B4D, vec![0x00]); // Terrain mode: General / Special Programs Off
+    rlm.uds_dids.insert(0x3B70, vec![100]); // FL height sensor voltage: 2.50 V (100 * 0.025)
+    rlm.uds_dids.insert(0x3B71, vec![101]); // FR height sensor voltage: 2.525 V
+    rlm.uds_dids.insert(0x3B72, vec![99]); // RL height sensor voltage: 2.475 V
+    rlm.uds_dids.insert(0x3B73, vec![100]); // RR height sensor voltage: 2.50 V
+    rlm.uds_dids.insert(0xD11A, vec![0x00]);
+    // Legacy L319/L322 RLM alias (0x747 -> 0x74F) kept for backwards compatibility
     let mut rlm_legacy = rlm.clone();
     rlm_legacy.short_name = "RLM_ALT".into();
     rlm_legacy.request_id = CanId::standard(0x747).unwrap();
     rlm_legacy.response_id = CanId::standard(0x74F).unwrap();
 
-    // Rear Differential Control Module (RDCM): MY10+ L319 uses 0x795 -> 0x79D (verified against OBDb LR4 + live traces)
+    // Rear Differential Control Module (RDCM): MY10+ L319 uses 0x795 -> 0x79D (OEM SDD verified)
     let mut rdcm = std_ecu(
         "RDCM",
         "Rear Differential Control Module",
@@ -287,7 +330,7 @@ fn build_jlr_lr4() -> VehicleEmulator {
     rdcm.uds_dids.insert(0x1E88, vec![0x00, 0x00]);
     rdcm.uds_dids.insert(0x1E89, vec![0x00, 0x00]);
     rdcm.uds_dids.insert(0x1E8A, vec![94]); // Rear e-diff temp: 54 C (94 - 40)
-    rdcm.uds_dids.insert(0xD120, vec![0x00]); // RDCM status byte (Car Scanner)
+    rdcm.uds_dids.insert(0xD120, vec![0x00]);
     let mut rdcm_legacy = rdcm.clone();
     rdcm_legacy.short_name = "RDCM_ALT".into();
     rdcm_legacy.request_id = CanId::standard(0x793).unwrap();
@@ -303,11 +346,25 @@ fn build_jlr_lr4() -> VehicleEmulator {
         vin,
         vec![],
     );
-    // 4-corner wheel speeds (km/h, verified via OBDb LR4 + Car Scanner)
+    // 4-corner wheel speeds (km/h) & steering angle (raw * 0.1 - 780 deg -> 0.0 deg = 7800)
     abs.uds_dids.insert(0x2B06, vec![0]);
     abs.uds_dids.insert(0x2B07, vec![0]);
     abs.uds_dids.insert(0x2B08, vec![0]);
     abs.uds_dids.insert(0x2B09, vec![0]);
+    abs.uds_dids.insert(0x3302, 7800u16.to_be_bytes().to_vec());
+
+    let mut tccm = std_ecu(
+        "TCCM",
+        "Transfer Case Control Module",
+        "drivetrain",
+        hs,
+        0x761,
+        0x769,
+        vin,
+        vec![],
+    );
+    tccm.uds_dids.insert(0xD11C, vec![82]); // Transfer case motor temp: 42 C (82 - 40)
+    tccm.uds_dids.insert(0x196C, 0u16.to_be_bytes().to_vec()); // Target torque: 0 Nm (parked)
 
     let mut atcm = std_ecu(
         "ATCM",
@@ -319,7 +376,6 @@ fn build_jlr_lr4() -> VehicleEmulator {
         vin,
         vec![],
     );
-    // Terrain Response program distance counters (24-bit, OBDb LR4 + Car Scanner)
     atcm.uds_dids.insert(0x2A36, vec![0x00, 0x00, 0x00]);
     atcm.uds_dids.insert(0x2A37, vec![0x00, 0x00, 0x00]);
     atcm.uds_dids.insert(0x2A38, vec![0x00, 0x00, 0x00]);
@@ -342,16 +398,30 @@ fn build_jlr_lr4() -> VehicleEmulator {
     );
     bcm.uds_dids.insert(0xFD2A, vec![0x00]); // Brake pedal released
     bcm.uds_dids.insert(0xDD09, vec![0x00]); // Vehicle speed: 0 km/h
-    // TPMS 4-wheel + spare pressures (raw * 0.01373 bar) & temps (raw - 50 C)
-    bcm.uds_dids.insert(0x2076, 168u16.to_be_bytes().to_vec()); // FL 2.31 bar
-    bcm.uds_dids.insert(0x2077, 169u16.to_be_bytes().to_vec()); // FR 2.32 bar
-    bcm.uds_dids.insert(0x2078, 182u16.to_be_bytes().to_vec()); // RR 2.50 bar
-    bcm.uds_dids.insert(0x2079, 181u16.to_be_bytes().to_vec()); // RL 2.49 bar
-    bcm.uds_dids.insert(0x207A, 185u16.to_be_bytes().to_vec()); // Spare 2.54 bar
-    bcm.uds_dids.insert(0x2A0A, vec![74]); // FL tire temp: 24 C
-    bcm.uds_dids.insert(0x2A0B, vec![75]); // FR tire temp: 25 C
-    bcm.uds_dids.insert(0x2A0C, vec![73]); // RL tire temp: 23 C
-    bcm.uds_dids.insert(0x2A0D, vec![73]); // RR tire temp: 23 C
+    // Master 448-byte CCF (196B Main + 252B EUCD) via UDS 22 E3 0E
+    bcm.uds_dids.insert(0xE30E, ccf.clone());
+    // OEM L319 12V BMS, ambient & TPMS DIDs
+    bcm.uds_dids.insert(0x4028, vec![84]); // 12V Battery SOC: 84%
+    bcm.uds_dids.insert(0x4029, vec![61]); // 12V Battery temp: 21 C (61 - 40)
+    bcm.uds_dids.insert(0x402A, vec![132]); // 12V Battery voltage: 12.60 V ((132 + 120) / 20)
+    bcm.uds_dids.insert(0x402B, vec![126]); // 12V Battery current: -1 A (126 - 127)
+    bcm.uds_dids.insert(0x4035, vec![62]); // Lowest recorded SOC: 62%
+    bcm.uds_dids.insert(0x4027, 410u16.to_be_bytes().to_vec()); // Battery days in service: 410 days
+    bcm.uds_dids.insert(0x4020, vec![1]); // Battery replacement resets: 1
+    bcm.uds_dids.insert(0xA494, vec![54]); // External ambient temp: 14 C (54 - 40)
+    bcm.uds_dids.insert(0x4127, vec![0]); // Missing TPMS wheel units: 0
+
+    let mut gwm = std_ecu(
+        "GWM",
+        "Gateway Module (MY14+)",
+        "body",
+        hs,
+        0x716,
+        0x71E,
+        vin,
+        vec![],
+    );
+    gwm.uds_dids.insert(0xE30E, ccf);
 
     let mut ipc = std_ecu(
         "IPC",
@@ -365,6 +435,7 @@ fn build_jlr_lr4() -> VehicleEmulator {
     );
     // Bench-confirmed JLR T5/X250 IPC Odometer DID 0x61BB: 24-bit BE * 0.1 km (128,953.0 km)
     ipc.uds_dids.insert(0x61BB, vec![0x13, 0xAD, 0x3A]);
+    ipc.uds_dids.insert(0xD111, vec![126]); // IPC supply voltage: 12.6 V (126 / 10)
 
     let ecus = vec![
         ecm,
@@ -390,6 +461,16 @@ fn build_jlr_lr4() -> VehicleEmulator {
             hs,
             0x797,
             0x79F,
+            vin,
+            vec![],
+        ),
+        std_ecu(
+            "GSM",
+            "Gear Shift Module",
+            "drivetrain",
+            hs,
+            0x732,
+            0x73A,
             vin,
             vec![],
         ),
@@ -419,23 +500,25 @@ fn build_jlr_lr4() -> VehicleEmulator {
             "Parking Brake Control Module",
             "chassis",
             hs,
-            0x764,
-            0x76C,
+            0x756,
+            0x75E,
             vin,
             vec![],
         ),
         rdcm,
         rdcm_legacy,
+        tccm,
         std_ecu(
-            "TCCM",
-            "Transfer Case Control Module",
-            "drivetrain",
+            "VIM",
+            "Vehicle Immobilizer Module",
+            "security",
             hs,
-            0x746,
-            0x74E,
+            0x722,
+            0x72A,
             vin,
             vec![],
         ),
+        gwm,
         bcm,
         // MS-CAN 125 kbps body & infotainment modules
         std_ecu(
@@ -3339,13 +3422,17 @@ mod tests {
     #[test]
     fn jlr_lr4_has_all_32_ecus_and_real_dtcs() {
         let mut lr4 = build_brand_vehicle(Brand::Jlr);
-        assert_eq!(lr4.ecus.len(), 34);
+        assert_eq!(lr4.ecus.len(), 37);
         // Query BCM (0x726) UDS 0x19 0x02 0xFF -> 4 DTCs
         let res = lr4.exchange_pdu(CanId::Standard(0x726), &[0x19, 0x02, 0xFF]);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].response_id, CanId::Standard(0x72E));
         // Header [0x59, 0x02, 0xFF] + 4 * 4 bytes = 19 bytes
         assert_eq!(res[0].payload.len(), 3 + 4 * 4);
+        // Query BCM (0x726) master 448-byte CCF via UDS 22 E3 0E
+        let ccf = lr4.exchange_pdu(CanId::Standard(0x726), &[0x22, 0xE3, 0x0E]);
+        assert_eq!(ccf.len(), 1);
+        assert_eq!(ccf[0].payload.len(), 3 + 448);
     }
 
     #[test]

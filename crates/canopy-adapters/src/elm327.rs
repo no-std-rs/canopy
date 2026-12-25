@@ -683,7 +683,11 @@ mod tests {
         assert!(jlr.handle_line("ATSH7E1").contains("OK"));
         assert!(jlr.handle_line("221E69").contains("621E696E"));
         assert!(jlr.handle_line("ATSH7D3").contains("OK"));
-        assert!(jlr.handle_line("223B03").contains("7DB05623B0300D7"));
+        assert!(jlr.handle_line("223B03").contains("7DB05623B0300CA"));
+        assert!(jlr.handle_line("223B07").contains("7DB05623B07053C"));
+        assert!(jlr.handle_line("ATSH726").contains("OK"));
+        assert!(jlr.handle_line("224028").contains("72E0462402854"));
+        assert!(jlr.handle_line("22E30E").contains("72E11C362E30E"));
         assert!(jlr.handle_line("ATSH795").contains("OK"));
         assert!(jlr.handle_line("221E8A").contains("79D04621E8A5E"));
         assert_eq!(jlr.vehicle.discrepancies.len(), 0);

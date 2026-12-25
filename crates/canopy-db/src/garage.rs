@@ -152,16 +152,39 @@ const fn f_u32(off: u8, num: i32, den: i32, offset_milli: i32) -> FormulaRecord 
 /// Complete verified read-only live telemetry catalog for LR4, Prius+ ZVW40, and Leaf ZE1.
 pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
     // =================== Land Rover Discovery 4 / LR4 (L319) ===================
+    // ECM (0x7E0 -> 0x7E8, HS-CAN) — OEM SDD L319 MY10/12/14 petrol V8 & diesel 3.0 TDV6/SDV6
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "ECM",
+        tx_id: 0x7E0,
+        rx_id: 0x7E8,
+        request: SignalRequest::UdsDid(0xF423),
+        key: "fuel_rail_pressure",
+        label: "Fuel Rail Pressure",
+        unit: "kPa",
+        formula: f_u16(0, 10, 1, 0),
+    },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "ECM",
         tx_id: 0x7E0,
         rx_id: 0x7E8,
         request: SignalRequest::UdsDid(0x033E),
-        key: "fuel_rail_pressure",
-        label: "Fuel Rail Pressure",
+        key: "boost_abs_kpa",
+        label: "Boost Absolute Pressure",
         unit: "kPa",
-        formula: f_u16(0, 1, 1, 0),
+        formula: f_u16(0, 125, 16_384, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "ECM",
+        tx_id: 0x7E0,
+        rx_id: 0x7E8,
+        request: SignalRequest::UdsDid(0xF405),
+        key: "coolant_temp_c",
+        label: "Engine Coolant Temperature",
+        unit: "C",
+        formula: f_u8(0, 1, 1, -40_000),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
@@ -181,7 +204,7 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         rx_id: 0x7E8,
         request: SignalRequest::UdsDid(0x03F3),
         key: "oil_temp_c",
-        label: "Engine Oil Temperature",
+        label: "Sump Oil Temperature",
         unit: "C",
         formula: f_u8(0, 1, 1, -40_000),
     },
@@ -198,15 +221,116 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
+        ecu_name: "ECM",
+        tx_id: 0x7E0,
+        rx_id: 0x7E8,
+        request: SignalRequest::UdsDid(0x1313),
+        key: "oil_temp_my12_c",
+        label: "Engine Oil Temperature (MY12+)",
+        unit: "C",
+        formula: f_u8(0, 1, 1, -40_000),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "ECM",
+        tx_id: 0x7E0,
+        rx_id: 0x7E8,
+        request: SignalRequest::UdsDid(0x0373),
+        key: "dpf_diff_p_b1_kpa",
+        label: "DPF Differential Pressure Bank 1",
+        unit: "kPa",
+        formula: f_u16(0, 8, 1000, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "ECM",
+        tx_id: 0x7E0,
+        rx_id: 0x7E8,
+        request: SignalRequest::UdsDid(0x0373),
+        key: "dpf_diff_p_b2_kpa",
+        label: "DPF Differential Pressure Bank 2",
+        unit: "kPa",
+        formula: f_u16(2, 8, 1000, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "ECM",
+        tx_id: 0x7E0,
+        rx_id: 0x7E8,
+        request: SignalRequest::UdsDid(0x042C),
+        key: "dpf_soot_pct",
+        label: "DPF Soot Concentration",
+        unit: "%",
+        formula: f_u16(0, 100, 65_535, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "ECM",
+        tx_id: 0x7E0,
+        rx_id: 0x7E8,
+        request: SignalRequest::UdsDid(0x0397),
+        key: "egt_pre_dpf_1_c",
+        label: "Exhaust Gas Temp Pre-DPF S1",
+        unit: "C",
+        formula: f_u8(0, 4, 1, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "ECM",
+        tx_id: 0x7E0,
+        rx_id: 0x7E8,
+        request: SignalRequest::UdsDid(0x0397),
+        key: "egt_pre_dpf_2_c",
+        label: "Exhaust Gas Temp Pre-DPF S2",
+        unit: "C",
+        formula: f_u8(1, 4, 1, 0),
+    },
+    // TCM (0x7E1 -> 0x7E9, HS-CAN) — ZF 6HP28 & 8HP70
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
         ecu_name: "TCM",
         tx_id: 0x7E1,
         rx_id: 0x7E9,
         request: SignalRequest::UdsDid(0x1E69),
         key: "gearbox_temp_c",
-        label: "Gearbox Oil Temperature",
+        label: "Gearbox Oil Temperature (6HP)",
         unit: "C",
         formula: f_u8(0, 1, 1, -40_000),
     },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "TCM",
+        tx_id: 0x7E1,
+        rx_id: 0x7E9,
+        request: SignalRequest::UdsDid(0x1FDC),
+        key: "gearbox_temp_8hp_c",
+        label: "Gearbox Oil Temperature (8HP)",
+        unit: "C",
+        formula: f_u8(0, 1, 1, -40_000),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "TCM",
+        tx_id: 0x7E1,
+        rx_id: 0x7E9,
+        request: SignalRequest::UdsDid(0x1FD0),
+        key: "gear_current",
+        label: "Transmission Current Gear",
+        unit: "gear",
+        formula: f_u8(0, 1, 1, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "TCM",
+        tx_id: 0x7E1,
+        rx_id: 0x7E9,
+        request: SignalRequest::UdsDid(0x1FE0),
+        key: "engine_torque_nm",
+        label: "Current Engine Torque",
+        unit: "Nm",
+        formula: f_u8(0, 4, 1, -100_000),
+    },
+    // ABS (0x760 -> 0x768, HS-CAN)
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "ABS",
@@ -253,25 +377,26 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
-        ecu_name: "RLM",
-        tx_id: 0x7D3,
-        rx_id: 0x7DB,
-        request: SignalRequest::UdsDid(0x2B12),
-        key: "ride_height_mm",
-        label: "Air Suspension Ride Height",
-        unit: "mm",
-        formula: f_u16(0, 1, 1, 0),
+        ecu_name: "ABS",
+        tx_id: 0x760,
+        rx_id: 0x768,
+        request: SignalRequest::UdsDid(0x3302),
+        key: "steering_angle_deg",
+        label: "Steering Wheel Angle",
+        unit: "deg",
+        formula: f_u16(0, 1, 10, -780_000),
     },
+    // RLM Air Suspension (0x7D3 -> 0x7DB, HS-CAN) — OEM L319 heights, gallery pressure & compressor
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "RLM",
         tx_id: 0x7D3,
         rx_id: 0x7DB,
         request: SignalRequest::UdsDid(0x3B03),
-        key: "air_spring_fr_psi",
-        label: "Air Spring Pressure FR",
-        unit: "psi",
-        formula: f_u8(1, 1, 5, 0),
+        key: "corner_height_fl_mm",
+        label: "Air Suspension Height FL",
+        unit: "mm",
+        formula: f_u16(0, 1, 1, -200_000),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
@@ -279,10 +404,10 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         tx_id: 0x7D3,
         rx_id: 0x7DB,
         request: SignalRequest::UdsDid(0x3B04),
-        key: "air_spring_fl_psi",
-        label: "Air Spring Pressure FL",
-        unit: "psi",
-        formula: f_u8(1, 1, 5, 0),
+        key: "corner_height_fr_mm",
+        label: "Air Suspension Height FR",
+        unit: "mm",
+        formula: f_u16(0, 1, 1, -200_000),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
@@ -290,10 +415,10 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         tx_id: 0x7D3,
         rx_id: 0x7DB,
         request: SignalRequest::UdsDid(0x3B05),
-        key: "air_spring_rr_psi",
-        label: "Air Spring Pressure RR",
-        unit: "psi",
-        formula: f_u8(1, 1, 5, 0),
+        key: "corner_height_rl_mm",
+        label: "Air Suspension Height RL",
+        unit: "mm",
+        formula: f_u16(0, 1, 1, -200_000),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
@@ -301,10 +426,43 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         tx_id: 0x7D3,
         rx_id: 0x7DB,
         request: SignalRequest::UdsDid(0x3B06),
-        key: "air_spring_rl_psi",
-        label: "Air Spring Pressure RL",
-        unit: "psi",
-        formula: f_u8(1, 1, 5, 0),
+        key: "corner_height_rr_mm",
+        label: "Air Suspension Height RR",
+        unit: "mm",
+        formula: f_u16(0, 1, 1, -200_000),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "RLM",
+        tx_id: 0x7D3,
+        rx_id: 0x7DB,
+        request: SignalRequest::UdsDid(0x3B07),
+        key: "air_gallery_pressure_kpa",
+        label: "Air Suspension Gallery Pressure",
+        unit: "kPa",
+        formula: f_u16(0, 1, 1, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "RLM",
+        tx_id: 0x7D3,
+        rx_id: 0x7DB,
+        request: SignalRequest::UdsDid(0xD11C),
+        key: "compressor_motor_temp_c",
+        label: "Air Compressor Motor Temp",
+        unit: "C",
+        formula: f_u8(0, 1, 1, -40_000),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "RLM",
+        tx_id: 0x7D3,
+        rx_id: 0x7DB,
+        request: SignalRequest::UdsDid(0x3B70),
+        key: "height_sensor_fl_v",
+        label: "Height Sensor FL Voltage",
+        unit: "V",
+        formula: f_u8(0, 25, 1000, 0),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
@@ -312,10 +470,10 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         tx_id: 0x7D3,
         rx_id: 0x7DB,
         request: SignalRequest::UdsDid(0x3B71),
-        key: "ride_height_front",
-        label: "Front Ride Height",
-        unit: "mm",
-        formula: f_u8(0, 1, 1, 0),
+        key: "height_sensor_fr_v",
+        label: "Height Sensor FR Voltage",
+        unit: "V",
+        formula: f_u8(0, 25, 1000, 0),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
@@ -323,11 +481,34 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         tx_id: 0x7D3,
         rx_id: 0x7DB,
         request: SignalRequest::UdsDid(0x3B72),
-        key: "ride_height_rear",
-        label: "Rear Ride Height",
-        unit: "mm",
+        key: "height_sensor_rl_v",
+        label: "Height Sensor RL Voltage",
+        unit: "V",
+        formula: f_u8(0, 25, 1000, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "RLM",
+        tx_id: 0x7D3,
+        rx_id: 0x7DB,
+        request: SignalRequest::UdsDid(0x3B73),
+        key: "height_sensor_rr_v",
+        label: "Height Sensor RR Voltage",
+        unit: "V",
+        formula: f_u8(0, 25, 1000, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "RLM",
+        tx_id: 0x7D3,
+        rx_id: 0x7DB,
+        request: SignalRequest::UdsDid(0x3B4D),
+        key: "terrain_mode",
+        label: "Terrain Response Mode",
+        unit: "mode",
         formula: f_u8(0, 1, 1, 0),
     },
+    // RDCM Rear E-Diff (0x795 -> 0x79D, HS-CAN) & TCCM Transfer Case (0x761 -> 0x769, HS-CAN)
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "RDCM",
@@ -335,7 +516,74 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         rx_id: 0x79D,
         request: SignalRequest::UdsDid(0x1E8A),
         key: "rear_diff_temp_c",
-        label: "Rear E-Diff Temperature",
+        label: "Rear E-Diff Sump Oil Temp",
+        unit: "C",
+        formula: f_u8(0, 1, 1, -40_000),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "TCCM",
+        tx_id: 0x761,
+        rx_id: 0x769,
+        request: SignalRequest::UdsDid(0xD11C),
+        key: "tccm_motor_temp_c",
+        label: "Transfer Case Motor Temp",
+        unit: "C",
+        formula: f_u8(0, 1, 1, -40_000),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "TCCM",
+        tx_id: 0x761,
+        rx_id: 0x769,
+        request: SignalRequest::UdsDid(0x196C),
+        key: "tccm_target_torque_nm",
+        label: "Transfer Case Target Torque",
+        unit: "Nm",
+        formula: f_u16(0, 1, 1, 0),
+    },
+    // BCM (0x726 -> 0x72E, HS-CAN) — 12V BMS, ambient & TPMS
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "BCM",
+        tx_id: 0x726,
+        rx_id: 0x72E,
+        request: SignalRequest::UdsDid(0x4028),
+        key: "bms_soc_pct",
+        label: "12V Battery State of Charge",
+        unit: "%",
+        formula: f_u8(0, 1, 1, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "BCM",
+        tx_id: 0x726,
+        rx_id: 0x72E,
+        request: SignalRequest::UdsDid(0x402A),
+        key: "bms_voltage_v",
+        label: "12V Battery Voltage (BMS)",
+        unit: "V",
+        formula: f_u8(0, 1, 20, 6_000),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "BCM",
+        tx_id: 0x726,
+        rx_id: 0x72E,
+        request: SignalRequest::UdsDid(0x402B),
+        key: "bms_current_a",
+        label: "12V Battery Current (BMS)",
+        unit: "A",
+        formula: f_u8(0, 1, 1, -127_000),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "BCM",
+        tx_id: 0x726,
+        rx_id: 0x72E,
+        request: SignalRequest::UdsDid(0x4029),
+        key: "bms_temp_c",
+        label: "12V Battery Temp (BMS)",
         unit: "C",
         formula: f_u8(0, 1, 1, -40_000),
     },
@@ -344,78 +592,57 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         ecu_name: "BCM",
         tx_id: 0x726,
         rx_id: 0x72E,
-        request: SignalRequest::UdsDid(0x2076),
-        key: "tpms_fl_bar",
-        label: "TPMS Front Left Pressure",
-        unit: "bar",
-        formula: f_u16(0, 1373, 100_000, 0),
+        request: SignalRequest::UdsDid(0x4035),
+        key: "bms_lowest_soc_pct",
+        label: "12V Battery Lowest SOC",
+        unit: "%",
+        formula: f_u8(0, 1, 1, 0),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "BCM",
         tx_id: 0x726,
         rx_id: 0x72E,
-        request: SignalRequest::UdsDid(0x2077),
-        key: "tpms_fr_bar",
-        label: "TPMS Front Right Pressure",
-        unit: "bar",
-        formula: f_u16(0, 1373, 100_000, 0),
+        request: SignalRequest::UdsDid(0x4027),
+        key: "bms_days_in_service",
+        label: "12V Battery Days in Service",
+        unit: "days",
+        formula: f_u16(0, 1, 1, 0),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "BCM",
         tx_id: 0x726,
         rx_id: 0x72E,
-        request: SignalRequest::UdsDid(0x2078),
-        key: "tpms_rr_bar",
-        label: "TPMS Rear Right Pressure",
-        unit: "bar",
-        formula: f_u16(0, 1373, 100_000, 0),
+        request: SignalRequest::UdsDid(0x4020),
+        key: "bms_reset_count",
+        label: "12V Battery Reset Count",
+        unit: "count",
+        formula: f_u8(0, 1, 1, 0),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "BCM",
         tx_id: 0x726,
         rx_id: 0x72E,
-        request: SignalRequest::UdsDid(0x2079),
-        key: "tpms_rl_bar",
-        label: "TPMS Rear Left Pressure",
-        unit: "bar",
-        formula: f_u16(0, 1373, 100_000, 0),
-    },
-    GarageSignalSpec {
-        vehicle: GarageVehicle::Lr4,
-        ecu_name: "BCM",
-        tx_id: 0x726,
-        rx_id: 0x72E,
-        request: SignalRequest::UdsDid(0x207A),
-        key: "tpms_spare_bar",
-        label: "TPMS Spare Tire Pressure",
-        unit: "bar",
-        formula: f_u16(0, 1373, 100_000, 0),
-    },
-    GarageSignalSpec {
-        vehicle: GarageVehicle::Lr4,
-        ecu_name: "BCM",
-        tx_id: 0x726,
-        rx_id: 0x72E,
-        request: SignalRequest::UdsDid(0x2A0A),
-        key: "tpms_fl_temp_c",
-        label: "TPMS Front Left Temp",
+        request: SignalRequest::UdsDid(0xA494),
+        key: "ambient_temp_c",
+        label: "External Ambient Temp",
         unit: "C",
-        formula: f_u8(0, 1, 1, -50_000),
+        formula: f_u8(0, 1, 1, -40_000),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "BCM",
         tx_id: 0x726,
         rx_id: 0x72E,
-        request: SignalRequest::UdsDid(0x2A0B),
-        key: "tpms_fr_temp_c",
-        label: "TPMS Front Right Temp",
-        unit: "C",
-        formula: f_u8(0, 1, 1, -50_000),
+        request: SignalRequest::UdsDid(0x4127),
+        key: "tpms_missing_units",
+        label: "Missing TPMS Wheel Units",
+        unit: "count",
+        formula: f_u8(0, 1, 1, 0),
     },
+    // IPC (0x720 -> 0x728, HS-CAN)
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "IPC",
@@ -423,9 +650,20 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         rx_id: 0x728,
         request: SignalRequest::UdsDid(0x61BB),
         key: "odometer_km",
-        label: "IPC Odometer (UDS 0x61BB)",
+        label: "IPC Odometer",
         unit: "km",
         formula: f_u24(0, 1, 10, 0),
+    },
+    GarageSignalSpec {
+        vehicle: GarageVehicle::Lr4,
+        ecu_name: "IPC",
+        tx_id: 0x720,
+        rx_id: 0x728,
+        request: SignalRequest::UdsDid(0xD111),
+        key: "ipc_supply_v",
+        label: "IPC Supply Voltage",
+        unit: "V",
+        formula: f_u8(0, 1, 10, 0),
     },
     // =================== Toyota Prius+ / Prius V (ZVW40, 2-way verified: priuscan MIT + OBDb) ===================
     GarageSignalSpec {
@@ -1686,18 +1924,521 @@ impl JlrCcfReassembler {
     }
 }
 
+/// Which block of the 448-byte Land Rover Discovery 4 (L319) CCF a field lives in.
+///
+/// On MY10–MY16 L319, UDS `22 E3 0E` on BCM (`0x726`) or GWM (`0x716`) returns both blocks
+/// concatenated (`0..196` = `Main`, `196..448` = `Eucd`). On MY10–MY13 ECM (`0x7E0`),
+/// `22 E5 21` returns `Main` (196 bytes) and `22 E6 21` returns `Eucd` (252 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JlrCcfBlock {
+    /// Block 0: Main CCF (196 bytes; bytes `0..196` of `22 E3 0E` or `22 E5 21`).
+    Main,
+    /// Block 1: Extended / EUCD CCF (252 bytes; bytes `196..448` of `22 E3 0E` or `22 E6 21`).
+    Eucd,
+}
+
+/// One factual enum option of an L319 CCF byte/bitmask field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JlrCcfEnumVal {
+    pub raw: u8,
+    pub label: &'static str,
+}
+
+/// Zero-allocation `#![no_std]` descriptor for one L319 Discovery 4 CCF parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JlrCcfFieldSpec {
+    pub block: JlrCcfBlock,
+    pub key: &'static str,
+    pub label: &'static str,
+    pub byte_offset: u16,
+    pub byte_len: u8,
+    pub mask: u8,
+    pub is_ascii: bool,
+    pub values: &'static [JlrCcfEnumVal],
+}
+
+/// Zero-allocation decoded view of one L319 CCF field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JlrCcfDecoded<'a> {
+    Ascii(&'a str),
+    Enum { raw: u8, label: &'static str },
+    Raw(u8),
+}
+
+const CCF_MAIN_LEN: usize = 196;
+
+/// Verified Discovery 4 (L319 MY10–MY16) CCF byte/bitmask map (Main 196B + EUCD 252B).
+pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "vin",
+        label: "VIN",
+        byte_offset: 3,
+        byte_len: 17,
+        mask: 0xFF,
+        is_ascii: true,
+        values: &[],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "model_year",
+        label: "Model Year",
+        byte_offset: 2,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x0B, label: "2005" },
+            JlrCcfEnumVal { raw: 0x0D, label: "2006" },
+            JlrCcfEnumVal { raw: 0x0F, label: "2007" },
+            JlrCcfEnumVal { raw: 0x11, label: "2008" },
+            JlrCcfEnumVal { raw: 0x13, label: "2009" },
+            JlrCcfEnumVal { raw: 0x15, label: "2010" },
+            JlrCcfEnumVal { raw: 0x16, label: "2011" },
+            JlrCcfEnumVal { raw: 0x17, label: "2012" },
+            JlrCcfEnumVal { raw: 0x18, label: "2013" },
+            JlrCcfEnumVal { raw: 0x19, label: "2014" },
+            JlrCcfEnumVal { raw: 0x1A, label: "2015" },
+            JlrCcfEnumVal { raw: 0x1B, label: "2016" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "transmission",
+        label: "Transmission",
+        byte_offset: 20,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Manual" },
+            JlrCcfEnumVal { raw: 0x02, label: "Automatic" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "engine_aspiration",
+        label: "Engine Aspiration",
+        byte_offset: 26,
+        byte_len: 1,
+        mask: 0x07,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Naturally Aspirated" },
+            JlrCcfEnumVal { raw: 0x02, label: "Turbocharged" },
+            JlrCcfEnumVal { raw: 0x03, label: "Supercharged" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "engine_type",
+        label: "Engine Type",
+        byte_offset: 26,
+        byte_len: 1,
+        mask: 0xF8,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x08, label: "Petrol V8" },
+            JlrCcfEnumVal { raw: 0x10, label: "Diesel V6" },
+            JlrCcfEnumVal { raw: 0x18, label: "Petrol V6" },
+            JlrCcfEnumVal { raw: 0x28, label: "Diesel V8" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "rear_diff_lock",
+        label: "Rear Locking E-Diff",
+        byte_offset: 33,
+        byte_len: 1,
+        mask: 0x10,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x00, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x10, label: "Fitted" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "air_suspension",
+        label: "4-Corner Air Suspension",
+        byte_offset: 34,
+        byte_len: 1,
+        mask: 0x04,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x00, label: "Coil / Not Fitted" },
+            JlrCcfEnumVal { raw: 0x04, label: "4-Corner Air Suspension" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "terrain_response",
+        label: "Terrain Response",
+        byte_offset: 34,
+        byte_len: 1,
+        mask: 0x08,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x00, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x08, label: "Fitted" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "tpms",
+        label: "TPMS",
+        byte_offset: 36,
+        byte_len: 1,
+        mask: 0x07,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "TPMS Fitted" },
+            JlrCcfEnumVal { raw: 0x02, label: "Deflation Warning Fitted" },
+            JlrCcfEnumVal { raw: 0x03, label: "Not Fitted" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "drive_side",
+        label: "Drive Side",
+        byte_offset: 37,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "LHD" },
+            JlrCcfEnumVal { raw: 0x02, label: "RHD" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "gearbox_speeds",
+        label: "Gearbox Speeds",
+        byte_offset: 176,
+        byte_len: 1,
+        mask: 0xE0,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x20, label: "6-Speed (ZF 6HP28)" },
+            JlrCcfEnumVal { raw: 0x40, label: "8-Speed (ZF 8HP70)" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "speed_control",
+        label: "Cruise / Speed Control",
+        byte_offset: 184,
+        byte_len: 1,
+        mask: 0xE0,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x20, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x40, label: "Standard Cruise" },
+            JlrCcfEnumVal { raw: 0x60, label: "Adaptive Cruise (ACC)" },
+            JlrCcfEnumVal { raw: 0x80, label: "ACC with Queue Assist" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "dab_main",
+        label: "DAB Digital Radio (Main)",
+        byte_offset: 76,
+        byte_len: 1,
+        mask: 0x01,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x00, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x01, label: "Fitted" },
+        ],
+    },
+    // EUCD / Extended CCF block (bytes 196..448 of `22 E3 0E` or `0..252` of `22 E6 21`)
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "headlamps",
+        label: "Headlamps",
+        byte_offset: 13,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Halogen Fixed" },
+            JlrCcfEnumVal { raw: 0x02, label: "Halogen Manual Level" },
+            JlrCcfEnumVal { raw: 0x03, label: "Bi-Xenon Auto Level" },
+            JlrCcfEnumVal { raw: 0x04, label: "Bi-Xenon AFS Bending" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "keyless",
+        label: "Keyless Entry / Start",
+        byte_offset: 20,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "None" },
+            JlrCcfEnumVal { raw: 0x02, label: "Keyless Entry & Start" },
+            JlrCcfEnumVal { raw: 0x03, label: "Keyless Start Only" },
+            JlrCcfEnumVal { raw: 0x04, label: "Keyless Entry & Start (Passive)" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "fuel_fired_heater",
+        label: "Fuel-Fired Heater (Webasto)",
+        byte_offset: 21,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x02, label: "FFH (Booster Only)" },
+            JlrCcfEnumVal { raw: 0x03, label: "FFPH (Parking Heater / Timed)" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "blind_spot_monitor",
+        label: "Blind Spot Monitor",
+        byte_offset: 36,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x03, label: "BSM Radar" },
+            JlrCcfEnumVal { raw: 0x06, label: "BSM + Rear Traffic Detection" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "parking_aid",
+        label: "Parking Aid (PDC)",
+        byte_offset: 58,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "None" },
+            JlrCcfEnumVal { raw: 0x02, label: "Rear Only" },
+            JlrCcfEnumVal { raw: 0x03, label: "Front & Rear" },
+            JlrCcfEnumVal { raw: 0x04, label: "Front, Corner & Rear" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "rear_ac",
+        label: "Rear Air Conditioning",
+        byte_offset: 63,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x02, label: "Fitted" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "memory_seats",
+        label: "Memory Seats",
+        byte_offset: 85,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Without Memory" },
+            JlrCcfEnumVal { raw: 0x02, label: "With Memory" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "park_camera",
+        label: "Park Assist / Surround Camera",
+        byte_offset: 98,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x02, label: "Surround Cameras (IPMB)" },
+            JlrCcfEnumVal { raw: 0x04, label: "Rear Camera Only" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "audio_tier",
+        label: "Audio System Tier",
+        byte_offset: 118,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "No Audio" },
+            JlrCcfEnumVal { raw: 0x02, label: "Base (6 Speakers)" },
+            JlrCcfEnumVal { raw: 0x03, label: "High (8 Speakers)" },
+            JlrCcfEnumVal { raw: 0x04, label: "Premium Harman/Kardon (12+ Speakers)" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "nav_region",
+        label: "Navigation Region",
+        byte_offset: 126,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x02, label: "Europe" },
+            JlrCcfEnumVal { raw: 0x03, label: "Japan" },
+            JlrCcfEnumVal { raw: 0x04, label: "USA / Canada" },
+            JlrCcfEnumVal { raw: 0x05, label: "Australia" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "bluetooth",
+        label: "Bluetooth / Audio Streaming",
+        byte_offset: 156,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x02, label: "Handsfree" },
+            JlrCcfEnumVal { raw: 0x03, label: "Handsfree + SMS" },
+            JlrCcfEnumVal { raw: 0x04, label: "Handsfree + Audio Streaming" },
+            JlrCcfEnumVal { raw: 0x05, label: "Handsfree + Voice + USB" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "front_camera",
+        label: "Front Parking Camera",
+        byte_offset: 206,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x02, label: "Single Front Camera" },
+            JlrCcfEnumVal { raw: 0x03, label: "Dual Front Cameras" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Eucd,
+        key: "side_cameras",
+        label: "Side Cameras",
+        byte_offset: 219,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
+            JlrCcfEnumVal { raw: 0x02, label: "Right Only" },
+            JlrCcfEnumVal { raw: 0x03, label: "Left Only" },
+            JlrCcfEnumVal { raw: 0x04, label: "Left & Right" },
+        ],
+    },
+];
+
+/// Decode one L319 CCF parameter from either a combined 448-byte `22 E3 0E` blob (`main` = all 448B,
+/// `eucd` = `&[]`) or separate `main` (196B `22 E5 21`) and `eucd` (252B `22 E6 21`) blocks.
+pub fn decode_l319_ccf_field<'a>(
+    spec: &JlrCcfFieldSpec,
+    main_or_combined: &'a [u8],
+    eucd_opt: &'a [u8],
+) -> Option<JlrCcfDecoded<'a>> {
+    let slice = match spec.block {
+        JlrCcfBlock::Main => main_or_combined,
+        JlrCcfBlock::Eucd => {
+            if !eucd_opt.is_empty() {
+                eucd_opt
+            } else if main_or_combined.len() > CCF_MAIN_LEN {
+                &main_or_combined[CCF_MAIN_LEN..]
+            } else {
+                return None;
+            }
+        }
+    };
+    let start = spec.byte_offset as usize;
+    let end = start + spec.byte_len as usize;
+    if end > slice.len() {
+        return None;
+    }
+    if spec.is_ascii {
+        let s = core::str::from_utf8(&slice[start..end]).ok()?;
+        let trimmed = s.trim_matches(|c: char| c == '\0' || c == ' ');
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(JlrCcfDecoded::Ascii(trimmed));
+    }
+    let raw = slice[start] & spec.mask;
+    if let Some(opt) = spec.values.iter().find(|v| v.raw == raw) {
+        Some(JlrCcfDecoded::Enum {
+            raw,
+            label: opt.label,
+        })
+    } else {
+        Some(JlrCcfDecoded::Raw(raw))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn all_three_garage_vehicles_have_rich_signal_catalogs() {
-        assert!(garage_signals_for(GarageVehicle::Lr4).count() >= 18);
+        assert!(garage_signals_for(GarageVehicle::Lr4).count() >= 35);
         assert!(garage_signals_for(GarageVehicle::PriusPlus).count() >= 15);
         assert!(garage_signals_for(GarageVehicle::LeafZe1).count() >= 15);
         assert!(garage_passive_signals_for(GarageVehicle::Lr4).count() >= 10);
         assert!(garage_passive_signals_for(GarageVehicle::PriusPlus).count() >= 7);
         assert!(garage_passive_signals_for(GarageVehicle::LeafZe1).count() >= 7);
+    }
+
+    #[test]
+    fn l319_ccf_decoder_decodes_combined_448b_e30e_blob() {
+        let mut blob = [0u8; 448];
+        blob[2] = 0x17; // MY2012
+        blob[3..20].copy_from_slice(b"SALAK2D42CA000001");
+        blob[20] = 0x02; // Automatic
+        blob[26] = 0x10 | 0x02; // Diesel V6 + Turbocharged
+        blob[33] = 0x10; // Rear Locking E-Diff fitted
+        blob[34] = 0x04 | 0x08; // 4-Corner Air Suspension + Terrain Response
+        blob[176] = 0x40; // 8-Speed ZF 8HP70
+        blob[196 + 21] = 0x03; // EUCD byte 21: FFPH Parking Heater
+        blob[196 + 98] = 0x02; // EUCD byte 98: Surround Cameras
+
+        let find = |k: &str| {
+            let f = L319_CCF_FIELDS.iter().find(|f| f.key == k).unwrap();
+            decode_l319_ccf_field(f, &blob, &[]).unwrap()
+        };
+        assert_eq!(find("vin"), JlrCcfDecoded::Ascii("SALAK2D42CA000001"));
+        assert_eq!(
+            find("engine_type"),
+            JlrCcfDecoded::Enum {
+                raw: 0x10,
+                label: "Diesel V6"
+            }
+        );
+        assert_eq!(
+            find("rear_diff_lock"),
+            JlrCcfDecoded::Enum {
+                raw: 0x10,
+                label: "Fitted"
+            }
+        );
+        assert_eq!(
+            find("fuel_fired_heater"),
+            JlrCcfDecoded::Enum {
+                raw: 0x03,
+                label: "FFPH (Parking Heater / Timed)"
+            }
+        );
     }
 
     #[test]
