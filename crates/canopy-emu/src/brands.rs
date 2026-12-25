@@ -261,6 +261,11 @@ fn build_jlr_lr4() -> VehicleEmulator {
     ecm.uds_dids.insert(0x040F, 950u32.to_be_bytes().to_vec()); // Cam adapt exhaust B1: 0.95 deg
     ecm.uds_dids.insert(0x0410, 1350u32.to_be_bytes().to_vec()); // Cam adapt intake B2: 1.35 deg
     ecm.uds_dids.insert(0x0411, 1050u32.to_be_bytes().to_vec()); // Cam adapt exhaust B2: 1.05 deg
+    ecm.uds_dids.insert(0x0330, 500u32.to_be_bytes().to_vec()); // Live VVT intake B1: 0.50 deg
+    ecm.uds_dids.insert(0x032F, 400u32.to_be_bytes().to_vec()); // Live VVT exhaust B1: 0.40 deg
+    ecm.uds_dids.insert(0x0337, 550u32.to_be_bytes().to_vec()); // Live VVT intake B2: 0.55 deg
+    ecm.uds_dids.insert(0x0331, 450u32.to_be_bytes().to_vec()); // Live VVT exhaust B2: 0.45 deg
+    ecm.uds_dids.insert(0x03C3, vec![64]); // Fuel pressure relief valve duty: ~25.1%
     ecm.uds_dids.insert(0x053B, vec![0u8; 39]); // Per-cylinder misfire block: 0 misfires across all cylinders
     ecm.uds_dids.insert(0xDD01, vec![0x01, 0xF7, 0xB9]); // ECM odometer: 128,953 km (u24 BE)
     ecm.uds_dids.insert(0x033E, 13200u16.to_be_bytes().to_vec()); // Boost abs pressure: ~100.7 kPa (raw * 125 / 16384)
@@ -296,6 +301,14 @@ fn build_jlr_lr4() -> VehicleEmulator {
     tcm.uds_dids.insert(0x1FD0, vec![0x00]); // Current gear: 0 (Park/Neutral)
     tcm.uds_dids.insert(0x1FE0, vec![37]); // Current engine torque: 48 Nm ((37 - 25) * 4)
     tcm.uds_dids.insert(0x1F12, vec![55]); // Torque converter temp: 70 C (55 * 2 - 40)
+    // ZF 6HP28 / 8HP70 clutch health & overheat forensics
+    tcm.uds_dids.insert(0x1E65, vec![0]); // Trans fluid over-temp counter: 0
+    tcm.uds_dids.insert(0x1E66, vec![0]); // Engine oil over-temp counter: 0
+    tcm.uds_dids.insert(0x1E71, vec![0]); // Engine coolant over-temp counter: 0
+    tcm.uds_dids.insert(0x1E6A, vec![0]); // TCM internal over-temp counter: 0
+    // Clutch A..E filling pressures (5 x u16 BE) & filling times (5 x u16 BE)
+    tcm.uds_dids.insert(0x1E85, vec![0x00, 0x1E, 0x00, 0x14, 0x00, 0x0A, 0x00, 0x18, 0x00, 0x24]);
+    tcm.uds_dids.insert(0x1E7E, vec![0x00, 0x0C, 0x00, 0x0A, 0x00, 0x08, 0x00, 0x0B, 0x00, 0x10]);
 
     // Air Suspension / RLM: MY10+ Discovery 4 L319 uses 0x7D3 -> 0x7DB (OEM SDD verified)
     let mut rlm = std_ecu(
@@ -343,6 +356,9 @@ fn build_jlr_lr4() -> VehicleEmulator {
     rdcm.uds_dids.insert(0x1E88, vec![0x00, 0x00]);
     rdcm.uds_dids.insert(0x1E89, vec![0x00, 0x00]);
     rdcm.uds_dids.insert(0x1E8A, vec![94]); // Rear e-diff temp: 54 C (94 - 40)
+    rdcm.uds_dids.insert(0xD11D, vec![47]); // Rear e-diff clutch temp: 54 C ((47 - 20) * 2)
+    rdcm.uds_dids.insert(0xD11E, 0u16.to_be_bytes().to_vec()); // Clutch over-temp events: 0
+    rdcm.uds_dids.insert(0xD11F, 0u16.to_be_bytes().to_vec()); // Motor over-temp events: 0
     rdcm.uds_dids.insert(0xD120, vec![0x00]);
     let mut rdcm_legacy = rdcm.clone();
     rdcm_legacy.short_name = "RDCM_ALT".into();
@@ -377,7 +393,22 @@ fn build_jlr_lr4() -> VehicleEmulator {
         vec![],
     );
     tccm.uds_dids.insert(0xD11C, vec![82]); // Transfer case motor temp: 42 C (82 - 40)
+    tccm.uds_dids.insert(0xD11F, 0u16.to_be_bytes().to_vec()); // Motor over-temp events: 0
+    tccm.uds_dids.insert(0xD12A, vec![2]); // Adaptation count: 2
     tccm.uds_dids.insert(0x196C, 0u16.to_be_bytes().to_vec()); // Target torque: 0 Nm (parked)
+
+    let mut pbm = std_ecu(
+        "PBM",
+        "Parking Brake Control Module",
+        "chassis",
+        hs,
+        0x756,
+        0x75E,
+        vin,
+        vec![],
+    );
+    pbm.uds_dids.insert(0x2B20, 4820u32.to_be_bytes().to_vec()); // Static EPB activations: 4,820
+    pbm.uds_dids.insert(0x2B21, 3u32.to_be_bytes().to_vec()); // Dynamic emergency EPB activations: 3
 
     let mut atcm = std_ecu(
         "ATCM",
@@ -421,6 +452,14 @@ fn build_jlr_lr4() -> VehicleEmulator {
     bcm.uds_dids.insert(0x4035, vec![62]); // Lowest recorded SOC: 62%
     bcm.uds_dids.insert(0x4027, 410u16.to_be_bytes().to_vec()); // Battery days in service: 410 days
     bcm.uds_dids.insert(0x4020, vec![1]); // Battery replacement resets: 1
+    bcm.uds_dids.insert(0x4025, 2070u16.to_be_bytes().to_vec()); // Quiescent sleep current: 35.0 mA ((2070 - 2000) / 2)
+    bcm.uds_dids.insert(0x401C, 125u16.to_be_bytes().to_vec()); // Cumulative sleep discharge: 2.50 Ah (125 / 50)
+    bcm.uds_dids.insert(0x2A00, vec![0x11, 0x22, 0x33, 0x01]); // TPMS FL sensor ID
+    bcm.uds_dids.insert(0x2A01, vec![0x11, 0x22, 0x33, 0x02]); // TPMS FR sensor ID
+    bcm.uds_dids.insert(0x2A02, vec![0x11, 0x22, 0x33, 0x03]); // TPMS RR sensor ID
+    bcm.uds_dids.insert(0x2A03, vec![0x11, 0x22, 0x33, 0x04]); // TPMS RL sensor ID
+    bcm.uds_dids.insert(0x2A04, vec![0x11, 0x22, 0x33, 0x05]); // TPMS Spare sensor ID
+    bcm.uds_dids.insert(0xC00B, vec![0u8; 56]); // Alarm recent events store (8 x 7B, all clear)
     bcm.uds_dids.insert(0xA494, vec![54]); // External ambient temp: 14 C (54 - 40)
     bcm.uds_dids.insert(0x4127, vec![0]); // Missing TPMS wheel units: 0
 
@@ -508,16 +547,7 @@ fn build_jlr_lr4() -> VehicleEmulator {
             vin,
             vec![],
         ),
-        std_ecu(
-            "PBM",
-            "Parking Brake Control Module",
-            "chassis",
-            hs,
-            0x756,
-            0x75E,
-            vin,
-            vec![],
-        ),
+        pbm,
         rdcm,
         rdcm_legacy,
         tccm,

@@ -1434,6 +1434,78 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                             "ECM Misfires (0x053B): trip_cat={tot_cat} trip_em={tot_em} cat_cyl1..8={cat_cyls:?} em_cyl1..8={em_cyls:?}"
                         ));
                     }
+                    // Strictly read-only ZF 6HP/8HP clutch A..E adaptation pressures (0x1E85) & fill times (0x1E7E)
+                    if bus
+                        .set_isotp_pair(CanId::Standard(0x7E1), Some(CanId::Standard(0x7E9)))
+                        .is_ok()
+                    {
+                        if let Ok(reps) = bus.exchange(CanId::Standard(0x7E1), &[0x22, 0x1E, 0x85])
+                            && let Some((_, p)) = reps
+                                .into_iter()
+                                .find(|(_, p)| p.len() >= 13 && p[0] == 0x62 && p[1] == 0x1E && p[2] == 0x85)
+                        {
+                            let b = &p[3..13];
+                            let v: Vec<u16> = (0..5)
+                                .map(|k| u16::from_be_bytes([b[k * 2], b[k * 2 + 1]]))
+                                .collect();
+                            extras.push(format!(
+                                "TCM ZF Clutch Fill Pressures (0x1E85): A={} B={} C={} D={} E={}",
+                                v[0], v[1], v[2], v[3], v[4]
+                            ));
+                        }
+                        if let Ok(reps) = bus.exchange(CanId::Standard(0x7E1), &[0x22, 0x1E, 0x7E])
+                            && let Some((_, p)) = reps
+                                .into_iter()
+                                .find(|(_, p)| p.len() >= 13 && p[0] == 0x62 && p[1] == 0x1E && p[2] == 0x7E)
+                        {
+                            let b = &p[3..13];
+                            let v: Vec<u16> = (0..5)
+                                .map(|k| u16::from_be_bytes([b[k * 2], b[k * 2 + 1]]))
+                                .collect();
+                            extras.push(format!(
+                                "TCM ZF Clutch Fill Times (0x1E7E): A={} B={} C={} D={} E={}",
+                                v[0], v[1], v[2], v[3], v[4]
+                            ));
+                        }
+                    }
+                    // Strictly read-only BCM 5-sensor TPMS IDs (0x2A00..0x2A04) & recent alarm events (0xC00B)
+                    if bus
+                        .set_isotp_pair(CanId::Standard(0x726), Some(CanId::Standard(0x72E)))
+                        .is_ok()
+                    {
+                        let mut tpms_ids = Vec::new();
+                        for (lbl, lo) in [("FL", 0x00u8), ("FR", 0x01), ("RR", 0x02), ("RL", 0x03), ("SP", 0x04)] {
+                            if let Ok(reps) = bus.exchange(CanId::Standard(0x726), &[0x22, 0x2A, lo])
+                                && let Some((_, p)) = reps
+                                    .into_iter()
+                                    .find(|(_, p)| p.len() >= 7 && p[0] == 0x62 && p[1] == 0x2A && p[2] == lo)
+                            {
+                                tpms_ids.push(format!("{lbl}={}", bytes_to_hex(&p[3..7])));
+                            }
+                        }
+                        if !tpms_ids.is_empty() {
+                            extras.push(format!("BCM TPMS Sensor IDs: {}", tpms_ids.join(" ")));
+                        }
+                        if let Ok(reps) = bus.exchange(CanId::Standard(0x726), &[0x22, 0xC0, 0x0B])
+                            && let Some((_, p)) = reps
+                                .into_iter()
+                                .find(|(_, p)| p.len() >= 59 && p[0] == 0x62 && p[1] == 0xC0 && p[2] == 0x0B)
+                        {
+                            let b = &p[3..59];
+                            let mut active = Vec::new();
+                            for ev in 0..8 {
+                                let chunk = &b[ev * 7..(ev + 1) * 7];
+                                if chunk.iter().any(|&x| x != 0) {
+                                    active.push(format!("#{}:{}", ev + 1, bytes_to_hex(chunk)));
+                                }
+                            }
+                            if active.is_empty() {
+                                extras.push("BCM Alarm Trigger History (0xC00B): 0 recorded events".into());
+                            } else {
+                                extras.push(format!("BCM Alarm Trigger History (0xC00B): {}", active.join(" ")));
+                            }
+                        }
+                    }
                     // Strictly read-only OEM UDS CCF read:
                     // 1) BCM (0x726) 22 E3 0E -> 448B (196B Main + 252B EUCD)
                     // 2) GWM (0x716) 22 E3 0E -> 448B (MY14+)
