@@ -94,6 +94,59 @@ pub fn parse_elm327_ext_frames(raw: &str, rx_id: u16, ext_addr: u8) -> Vec<Vec<u
     frames
 }
 
+/// Encode an ISO 15765-2 Extended Addressing TX payload into 1 or more 8-byte CAN frames
+/// (`[ext_addr, pci, ...]`, zero-padded to 8 bytes as required by Toyota `0x750` gateways).
+///
+/// - `payload.len() <= 6`: Single Frame `[ext, len, payload..., 0..]`
+/// - `payload.len() > 6`: First Frame `[ext, 0x10|hi, lo, p[0..5]]` followed by
+///   Consecutive Frames `[ext, 0x20|seq, p[..6], 0..]` (e.g. Smart Key `750:B5 3B 11` 8-byte write).
+pub fn encode_ext_isotp_tx_frames(ext_addr: u8, payload: &[u8]) -> Vec<[u8; 8]> {
+    let mut frames = Vec::new();
+    if payload.len() <= 6 {
+        let mut sf = [0u8; 8];
+        sf[0] = ext_addr;
+        sf[1] = payload.len() as u8;
+        sf[2..2 + payload.len()].copy_from_slice(payload);
+        frames.push(sf);
+        return frames;
+    }
+    let total = payload.len();
+    let mut ff = [0u8; 8];
+    ff[0] = ext_addr;
+    ff[1] = 0x10 | (((total >> 8) as u8) & 0x0F);
+    ff[2] = (total & 0xFF) as u8;
+    ff[3..8].copy_from_slice(&payload[..5]);
+    frames.push(ff);
+
+    let mut offset = 5;
+    let mut seq: u8 = 1;
+    while offset < total {
+        let mut cf = [0u8; 8];
+        cf[0] = ext_addr;
+        cf[1] = 0x20 | (seq & 0x0F);
+        let take = (total - offset).min(6);
+        cf[2..2 + take].copy_from_slice(&payload[offset..offset + take]);
+        frames.push(cf);
+        offset += take;
+        seq = seq.wrapping_add(1) & 0x0F;
+    }
+    frames
+}
+
+/// Returns true if an extended ISO-TP frame is a `0x7F <sid> 0x78` (ResponsePending) single frame.
+pub fn is_ext_isotp_response_pending(frame: &[u8]) -> bool {
+    frame.len() >= 5 && frame[1] == 0x03 && frame[2] == 0x7F && frame[4] == 0x78
+}
+
+/// Select the final non-ResponsePending reply frame from a sequence of extended ISO-TP RX frames.
+pub fn select_ext_isotp_reply(frames: &[Vec<u8>]) -> Option<&[u8]> {
+    frames
+        .iter()
+        .find(|f| !is_ext_isotp_response_pending(f))
+        .or_else(|| frames.last())
+        .map(Vec::as_slice)
+}
+
 /// Reassemble an ISO 15765-2 Extended Addressing single-frame or multi-frame reply
 /// from raw CAN frames (starting at `[ext_addr, pci, ...]`).
 ///
@@ -310,6 +363,10 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
     /// Execute an ISO 15765-2 Extended Addressing PDU (e.g. Toyota Body Gateway `0x750 -> 0x758`,
     /// `ext_addr = 0x40` Main Body / `0xB5` Smart Key) using manual `ATAL` + `ATCAF0` + `ATCFC0`
     /// framing so ELM327 v1.5 adapters (where `ATCEA` silently fails) work reliably.
+    ///
+    /// Supports both single-frame (`<= 6` bytes) and multi-frame (`> 6` bytes, e.g. Smart Key
+    /// 6-byte `3B 11` writes) TX, multi-frame RX with Flow Control, and skipping `NRC 0x78`
+    /// (`ResponsePending`) frames emitted during EEPROM writes.
     pub fn exchange_extended_isotp(
         &mut self,
         tx: u16,
@@ -317,31 +374,59 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
         ext_addr: u8,
         payload: &[u8],
     ) -> Result<Option<Vec<u8>>, String> {
-        if payload.len() > 6 {
+        if payload.len() > 4095 {
             return Err(format!(
-                "Extended ISO-TP single-frame TX exceeds 6 bytes ({})",
+                "Extended ISO-TP TX exceeds 4095 bytes ({})",
                 payload.len()
             ));
         }
         self.send_raw("ATH1")?;
         self.send_raw("ATCAF0")?;
         self.send_raw("ATCFC0")?;
+        self.send_raw("ATST96")?;
         self.send_raw(&format!("ATSH{tx:03X}"))?;
         self.send_raw(&format!("ATCRA{rx:03X}"))?;
         self.current_header = None;
         self.current_rx_filter = None;
 
-        let mut frame = [0u8; 8];
-        frame[0] = ext_addr;
-        frame[1] = payload.len() as u8;
-        frame[2..2 + payload.len()].copy_from_slice(payload);
-        let mut hex = String::with_capacity(16);
-        for b in frame {
-            hex.push_str(&format!("{b:02X}"));
-        }
-        let raw = self.send_raw(&hex)?;
-        let frames = parse_elm327_ext_frames(&raw, rx, ext_addr);
-        let result = if let Some(first) = frames.first()
+        let tx_frames = encode_ext_isotp_tx_frames(ext_addr, payload);
+        let fmt_frame = |f: &[u8; 8]| -> String {
+            let mut hex = String::with_capacity(16);
+            for b in f {
+                hex.push_str(&format!("{b:02X}"));
+            }
+            hex
+        };
+
+        let raw_rx = if tx_frames.len() == 1 {
+            self.send_raw(&fmt_frame(&tx_frames[0]))?
+        } else {
+            // Send First Frame and verify ECU replies with Flow Control (`[ext, 0x30, ...]`)
+            let ff_raw = self.send_raw(&fmt_frame(&tx_frames[0]))?;
+            let fc_frames = parse_elm327_ext_frames(&ff_raw, rx, ext_addr);
+            let got_fc = fc_frames
+                .iter()
+                .any(|f| f.len() >= 2 && (f[1] & 0xF0) == 0x30);
+            if !got_fc {
+                let _ = self.send_raw("ATH0");
+                let _ = self.send_raw("ATCAF1");
+                let _ = self.send_raw("ATCFC1");
+                return Ok(select_ext_isotp_reply(&fc_frames)
+                    .and_then(decode_ext_isotp_first_or_single)
+                    .map(|(mut d, t)| {
+                        d.truncate(t);
+                        d
+                    }));
+            }
+            let mut last_raw = String::new();
+            for cf in &tx_frames[1..] {
+                last_raw = self.send_raw(&fmt_frame(cf))?;
+            }
+            last_raw
+        };
+
+        let frames = parse_elm327_ext_frames(&raw_rx, rx, ext_addr);
+        let result = if let Some(first) = select_ext_isotp_reply(&frames)
             && let Some((mut data, total)) = decode_ext_isotp_first_or_single(first)
         {
             if data.len() < total {
@@ -413,5 +498,23 @@ mod tests {
         let (head, total) = decode_ext_isotp_first_or_single(&ff[0]).unwrap();
         assert_eq!(total, 0x3A);
         assert_eq!(head, alloc::vec![0xE8, 0x03, 0x00, 0x04, 0xFF]);
+
+        // Multi-frame TX (Smart Key 750:B5 3B 11 14 00 00 00 00 00 -> 8 bytes -> FF + CF)
+        let tx = encode_ext_isotp_tx_frames(0xB5, &[0x3B, 0x11, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(tx.len(), 2);
+        assert_eq!(tx[0], [0xB5, 0x10, 0x08, 0x3B, 0x11, 0x14, 0x00, 0x00]);
+        assert_eq!(tx[1], [0xB5, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        // Skip NRC 0x78 (ResponsePending) before positive 7B 12 EEPROM write reply
+        let write_rx = parse_elm327_ext_frames(
+            "75840037F3B78000000\r75840027B1200000000\r\r>",
+            0x758,
+            0x40,
+        );
+        assert_eq!(write_rx.len(), 2);
+        let chosen = select_ext_isotp_reply(&write_rx).unwrap();
+        let (pdu, len) = decode_ext_isotp_first_or_single(chosen).unwrap();
+        assert_eq!(len, 2);
+        assert_eq!(pdu, alloc::vec![0x7B, 0x12]);
     }
 }

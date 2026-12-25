@@ -107,6 +107,8 @@ pub struct EcuNode {
     pub kwp_vin_fallback: bool,
     /// Toyota KWP-over-CAN Service `0xA8 <subfunc>` TLV support tables (`0x01` LDS, `0x02` Active Test, `0x03` Customize).
     pub toyota_a8: BTreeMap<u8, Vec<u8>>,
+    /// Optional ISO 15765-2 Extended Addressing target byte (e.g. Toyota `0x750`: `Some(0x40)` Main Body, `Some(0xB5)` Smart Key).
+    pub ext_addr: Option<u8>,
 }
 
 impl EcuNode {
@@ -209,6 +211,7 @@ impl EcuNode {
             status_availability_mask: 0xFF,
             kwp_vin_fallback: true,
             toyota_a8: BTreeMap::new(),
+            ext_addr: None,
         }
     }
 
@@ -1194,13 +1197,59 @@ impl EcuNode {
                 ),
             );
         }
+        // Toyota A8 03 Customize enforcement (hardware-verified on 2014 ZVW40):
+        // - 0x3B <lid> payload MUST match the full A8 03 mask length (including zero-mask bytes),
+        //   else real ECUs reject with NRC 0x12.
+        // - Unmasked bits are silently preserved (written &= mask) and stored compressed back into
+        //   0x21 <lid> (zero-mask bytes omitted on wire).
+        if let Some(a8_tlv) = self.toyota_a8.get(&0x03)
+            && let Some(mask) = canopy_db::find_toyota_a8_mask(a8_tlv, lid)
+        {
+            let written = &req[2..];
+            if written.len() != mask.len() {
+                return Self::nrc(
+                    0x3B,
+                    NegativeResponseCode::SubFunctionNotSupported,
+                    DiscrepancyKind::MalformedRequest,
+                    &format!(
+                        "Toyota A8 03 0x3B(0x{lid:02X}) expects {} expanded bytes, got {}",
+                        mask.len(),
+                        written.len()
+                    ),
+                );
+            }
+            let prev_wire = self.kwp_locals.get(&lid).cloned().unwrap_or_default();
+            let mut merged = alloc::vec![0u8; mask.len()];
+            let _ = canopy_db::toyota_expand_for_a8_mask(&prev_wire, mask, &mut merged);
+            for i in 0..mask.len() {
+                merged[i] = (merged[i] & !mask[i]) | (written[i] & mask[i]);
+            }
+            let mut next_wire = alloc::vec![0u8; mask.len()];
+            let wn = canopy_db::toyota_compress_for_a8_mask(&merged, mask, &mut next_wire)
+                .unwrap_or(0);
+            next_wire.truncate(wn);
+            let old_val = self.kwp_locals.insert(lid, next_wire.clone());
+            return EcuReply {
+                response_bytes: vec![0x7B, lid],
+                suppress_response: false,
+                discrepancy: Some((
+                    DiscrepancyKind::MutatingServiceObserved,
+                    format!(
+                        "Toyota A8 03 0x3B(0x{lid:02X}) {:02X?} -> {:02X?} in sandbox",
+                        old_val.as_deref().unwrap_or(&[]),
+                        next_wire
+                    ),
+                )),
+            };
+        }
         let old_val = self.kwp_locals.insert(lid, req[2..].to_vec());
         // Mirror single-byte KWP2000 comfort work-support writes (e.g. Nissan BCM 0x3B <lid> <val>)
         // into their corresponding 0x21 <read_lid> configuration bitmap so readback matches real hardware.
         if req.len() == 3 {
             let val = req[2];
             for spec in canopy_db::COMFORT_SETTINGS {
-                if self.cfg.request_id == CanId::Standard(spec.tx_id)
+                if spec.write_style == canopy_db::ComfortWriteStyle::SingleByte
+                    && self.cfg.request_id == CanId::Standard(spec.tx_id)
                     && spec.write_lid == lid
                     && let Some(rd) = spec.read
                     && let Some(mode) = spec.modes.iter().find(|m| m.write_val == val)

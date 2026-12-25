@@ -56,6 +56,98 @@ impl KwpBitfieldRead {
     }
 }
 
+/// Wire write framing strategy for a `ComfortSettingSpec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComfortWriteStyle {
+    /// Nissan KWP2000 work-support style: write a single parameter byte `0x3B <write_lid> <write_val>`.
+    SingleByte,
+    /// Toyota KWP-over-CAN `A8 03` Read-Modify-Write style:
+    /// - Reads (`0x21 <lid>`) omit bytes whose `A8 03` mask byte is `0x00`.
+    /// - Writes (`0x3B <lid> <expanded...>`) require the full `A8 03` mask length with `0x00`
+    ///   re-inserted at zero-mask slots.
+    /// - `read.data_offset` is indexed in **expanded `A8 03` coordinates**, so a single catalog
+    ///   definition works across trims regardless of which intermediate mask bytes are `0x00`.
+    ToyotaA8Rmw,
+}
+
+/// Find the `A8 03` support mask bytes for `target_lid` inside a Toyota `0xE8 0x03 ...` TLV payload
+/// (accepts either the full PDU starting with `[0xE8, 0x03, ...]` or the bare TLV body).
+pub fn find_toyota_a8_mask(a803_reply: &[u8], target_lid: u8) -> Option<&[u8]> {
+    let body = if a803_reply.len() >= 2 && a803_reply[0] == 0xE8 && a803_reply[1] == 0x03 {
+        &a803_reply[2..]
+    } else {
+        a803_reply
+    };
+    let mut i = 0;
+    while i + 2 <= body.len() {
+        let lid = body[i];
+        let len = body[i + 1] as usize;
+        i += 2;
+        if i + len > body.len() {
+            break;
+        }
+        if lid == target_lid {
+            return Some(&body[i..i + len]);
+        }
+        i += len;
+    }
+    None
+}
+
+/// Expand a compressed Toyota `0x21 <lid>` wire payload into full `A8 03` mask-length coordinates
+/// by inserting `0x00` wherever `a8_mask[i] == 0x00` (required before `0x3B <lid>` writes and
+/// for spec-indexed bitfield decoding).
+///
+/// Returns the written length (`a8_mask.len()`), or `None` if `out` is too small.
+pub fn toyota_expand_for_a8_mask(wire: &[u8], a8_mask: &[u8], out: &mut [u8]) -> Option<usize> {
+    if out.len() < a8_mask.len() {
+        return None;
+    }
+    let mut wi = 0usize;
+    for (i, &m) in a8_mask.iter().enumerate() {
+        if m == 0 {
+            out[i] = 0;
+        } else {
+            out[i] = wire.get(wi).copied().unwrap_or(0);
+            wi += 1;
+        }
+    }
+    Some(a8_mask.len())
+}
+
+/// Compress a full `A8 03`-expanded payload back to Toyota `0x21 <lid>` wire format by dropping
+/// every byte whose `a8_mask[i] == 0x00`.
+pub fn toyota_compress_for_a8_mask(
+    expanded: &[u8],
+    a8_mask: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    if expanded.len() < a8_mask.len() {
+        return None;
+    }
+    let mut wi = 0usize;
+    for (i, &m) in a8_mask.iter().enumerate() {
+        if m != 0 {
+            if wi >= out.len() {
+                return None;
+            }
+            out[wi] = expanded[i];
+            wi += 1;
+        }
+    }
+    Some(wi)
+}
+
+/// Check whether an ECU's live `A8 03` mask enables all bits required by `rd`.
+pub const fn toyota_a8_supports_bitfield(a8_mask: &[u8], rd: &KwpBitfieldRead) -> bool {
+    let idx = rd.data_offset as usize;
+    if idx >= a8_mask.len() {
+        return false;
+    }
+    let shifted = rd.bit_mask.wrapping_shl(rd.bit_shift as u32);
+    (a8_mask[idx] & shifted) == shifted
+}
+
 /// Factual specification of one comfort customization setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComfortSettingSpec {
@@ -63,15 +155,19 @@ pub struct ComfortSettingSpec {
     pub ecu_name: &'static str,
     pub tx_id: u16,
     pub rx_id: u16,
-    /// Diagnostic session subfunction (`0x10 <session_subfunction>`, e.g. `0xC0` for Nissan KWP).
+    /// Optional ISO 15765-2 Extended Addressing target byte (e.g. Toyota `0x750`: `Some(0x40)` Main Body, `Some(0xB5)` Smart Key).
+    pub ext_addr: Option<u8>,
+    /// Diagnostic session subfunction (`0x10 <session_subfunction>`, e.g. `0xC0` Nissan KWP, `0x00` none needed).
     pub session_subfunction: u8,
+    /// Write framing strategy (`SingleByte` vs `ToyotaA8Rmw`).
+    pub write_style: ComfortWriteStyle,
     /// Logical group: `"locks"`, `"beeps"`, `"wipers"`, `"lights"`, `"windows"`, `"mirrors"`, `"hvac"`.
     pub category: &'static str,
     /// CLI key slug (e.g. `"selective-unlock"`).
     pub key: &'static str,
     /// Concise human-readable title.
     pub label: &'static str,
-    /// KWP2000 `0x3B <write_lid> <write_val>` local identifier.
+    /// KWP2000 `0x3B <write_lid> ...` local identifier.
     pub write_lid: u8,
     /// Optional additional KWP2000 `0x3B <lid> <write_val>` LIDs written with the same byte
     /// (e.g. VSP multi-channel volume `3B 08`, `3B 02`, `3B 03`).
@@ -432,7 +528,9 @@ const fn ze1_bcm(
         ecu_name: "BCM",
         tx_id: 0x745,
         rx_id: 0x765,
+        ext_addr: None,
         session_subfunction: 0xC0,
+        write_style: ComfortWriteStyle::SingleByte,
         category,
         key,
         label,
@@ -455,7 +553,9 @@ const fn ze1_hvac(
         ecu_name: "HVAC",
         tx_id: 0x744,
         rx_id: 0x764,
+        ext_addr: None,
         session_subfunction: 0xC0,
+        write_style: ComfortWriteStyle::SingleByte,
         category: "hvac",
         key,
         label,
@@ -478,7 +578,9 @@ const fn ze1_sonar(
         ecu_name: "SONAR_C",
         tx_id: 0x75D,
         rx_id: 0x77D,
+        ext_addr: None,
         session_subfunction: 0xC0,
+        write_style: ComfortWriteStyle::SingleByte,
         category: "sonar",
         key,
         label,
@@ -502,7 +604,9 @@ const fn ze1_avm(
         ecu_name: "AVM",
         tx_id: 0x7B7,
         rx_id: 0x7BA,
+        ext_addr: None,
         session_subfunction: 0xC0,
+        write_style: ComfortWriteStyle::SingleByte,
         category,
         key,
         label,
@@ -510,6 +614,108 @@ const fn ze1_avm(
         extra_write_lids: &[],
         commit_pdu: None,
         read: None,
+        modes,
+    }
+}
+
+// === Mode tables & helpers for Toyota Prius+ (ZVW40, KWP 0xA8 0x03 / 0x21 / 0x3B) ===
+
+static MODES_OFF0_ON1: &[CustomizeMode] =
+    &[mode("off", "Off", 0x00, 0x00), mode("on", "On", 0x01, 0x01)];
+
+static MODES_PRIUS_REVERSE_BEEP: &[CustomizeMode] = &[
+    mode("continuous", "Continuous Beep", 0x00, 0x00),
+    mode("single", "Single Beep", 0x01, 0x01),
+];
+
+static MODES_PRIUS_ODO_TIMER: &[CustomizeMode] = &[
+    mode("30s", "30 seconds", 0x00, 0x00),
+    mode("1m", "1 minute", 0x01, 0x01),
+    mode("10m", "10 minutes", 0x02, 0x02),
+    mode("off", "Off", 0x03, 0x03),
+];
+
+static MODES_PRIUS_KEY_REMINDER_SPEED: &[CustomizeMode] = &[
+    mode("medium", "Medium", 0x00, 0x00),
+    mode("slow", "Slow", 0x01, 0x01),
+    mode("fast", "Fast", 0x02, 0x02),
+];
+
+static MODES_PRIUS_INTERIOR_LIGHT_TIMER: &[CustomizeMode] = &[
+    mode("15s", "15 seconds", 0x00, 0x00),
+    mode("7.5s", "7.5 seconds", 0x01, 0x01),
+    mode("30s", "30 seconds", 0x02, 0x02),
+];
+
+static MODES_PRIUS_RELOCK_TIMER: &[CustomizeMode] = &[
+    mode("30s", "30 seconds", 0x00, 0x00),
+    mode("60s", "60 seconds", 0x01, 0x01),
+    mode("120s", "120 seconds", 0x02, 0x02),
+];
+
+static MODES_PRIUS_START_ZONE: &[CustomizeMode] = &[
+    mode("front", "Front Seats Only", 0x00, 0x00),
+    mode("anywhere", "Anywhere Inside Cabin", 0x01, 0x01),
+];
+
+static MODES_PRIUS_SMART_RELOCK_DELAY: &[CustomizeMode] = &[
+    mode("0.5s", "0.5 seconds", 0x00, 0x00),
+    mode("1.5s", "1.5 seconds", 0x01, 0x01),
+    mode("2.5s", "2.5 seconds", 0x02, 0x02),
+    mode("5s", "5 seconds", 0x03, 0x03),
+];
+
+static MODES_PRIUS_TEMP_OFFSET: &[CustomizeMode] = &[
+    mode("-3c", "-3 C", 0x01, 0x01),
+    mode("-2c", "-2 C", 0x02, 0x02),
+    mode("-1c", "-1 C", 0x04, 0x04),
+    mode("0c", "0 C (Normal)", 0x08, 0x08),
+    mode("+1c", "+1 C", 0x10, 0x10),
+    mode("+2c", "+2 C", 0x20, 0x20),
+    mode("+3c", "+3 C", 0x40, 0x40),
+];
+
+static MODES_PRIUS_FAN_RAMP: &[CustomizeMode] = &[
+    mode("slow", "Slow", 0x01, 0x01),
+    mode("normal", "Normal", 0x02, 0x02),
+    mode("fast", "Fast", 0x04, 0x04),
+];
+
+#[allow(clippy::too_many_arguments)]
+const fn prius_a8(
+    ecu_name: &'static str,
+    tx_id: u16,
+    rx_id: u16,
+    ext_addr: Option<u8>,
+    category: &'static str,
+    key: &'static str,
+    label: &'static str,
+    lid: u8,
+    spec_byte_offset: u8,
+    bit_shift: u8,
+    bit_mask: u8,
+    modes: &'static [CustomizeMode],
+) -> ComfortSettingSpec {
+    ComfortSettingSpec {
+        vehicle: GarageVehicle::PriusPlus,
+        ecu_name,
+        tx_id,
+        rx_id,
+        ext_addr,
+        session_subfunction: 0x00,
+        write_style: ComfortWriteStyle::ToyotaA8Rmw,
+        category,
+        key,
+        label,
+        write_lid: lid,
+        extra_write_lids: &[],
+        commit_pdu: None,
+        read: Some(KwpBitfieldRead {
+            read_lid: lid,
+            data_offset: spec_byte_offset,
+            bit_shift,
+            bit_mask,
+        }),
         modes,
     }
 }
@@ -1034,7 +1240,9 @@ pub static COMFORT_SETTINGS: &[ComfortSettingSpec] = &[
         ecu_name: "AVM",
         tx_id: 0x7B7,
         rx_id: 0x7BA,
+        ext_addr: None,
         session_subfunction: 0xC0,
+        write_style: ComfortWriteStyle::SingleByte,
         category: "avm",
         key: "avm-mod",
         label: "Moving Object Detection (MOD)",
@@ -1083,7 +1291,9 @@ pub static COMFORT_SETTINGS: &[ComfortSettingSpec] = &[
         ecu_name: "VSP",
         tx_id: 0x73F,
         rx_id: 0x761,
+        ext_addr: None,
         session_subfunction: 0xC0,
+        write_style: ComfortWriteStyle::SingleByte,
         category: "sound",
         key: "vsp-volume",
         label: "VSP Pedestrian Sound Volume (Default..+3dB)",
@@ -1103,7 +1313,9 @@ pub static COMFORT_SETTINGS: &[ComfortSettingSpec] = &[
         ecu_name: "VSP",
         tx_id: 0x73F,
         rx_id: 0x761,
+        ext_addr: None,
         session_subfunction: 0xC0,
+        write_style: ComfortWriteStyle::SingleByte,
         category: "sound",
         key: "vsp-on",
         label: "Re-Enable VSP Pedestrian Sound",
@@ -1113,6 +1325,420 @@ pub static COMFORT_SETTINGS: &[ComfortSettingSpec] = &[
         read: None,
         modes: MODES_VSP_ON,
     },
+    // =========================================================================
+    // Toyota Prius+ / Prius V (ZVW40, KWP-over-CAN A8 03 / 21 / 3B)
+    // Hardware-verified on 2014 EU ZVW40 Li-Ion across METER, AC, MAIN_BODY, SMART_KEY.
+    // =========================================================================
+    // --- Combination Meter (0x7C0 -> 0x7C8) ---
+    prius_a8(
+        "METER",
+        0x7C0,
+        0x7C8,
+        None,
+        "beeps",
+        "driver-seatbelt-beep",
+        "Driver Seatbelt Warning Buzzer",
+        0xA7,
+        0,
+        7,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "METER",
+        0x7C0,
+        0x7C8,
+        None,
+        "beeps",
+        "passenger-seatbelt-beep",
+        "Front Passenger Seatbelt Warning Buzzer",
+        0xA7,
+        0,
+        6,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "METER",
+        0x7C0,
+        0x7C8,
+        None,
+        "beeps",
+        "rear-seatbelt-beep",
+        "Rear Passengers Seatbelt Warning Buzzer",
+        0xA7,
+        0,
+        5,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "METER",
+        0x7C0,
+        0x7C8,
+        None,
+        "beeps",
+        "reverse-beep",
+        "Reverse Gear Beep (Single vs Continuous)",
+        0xAC,
+        0,
+        6,
+        0x03,
+        MODES_PRIUS_REVERSE_BEEP,
+    ),
+    prius_a8(
+        "METER",
+        0x7C0,
+        0x7C8,
+        None,
+        "display",
+        "odo-off-timer",
+        "Odometer Display Duration After Ignition Off",
+        0xAE,
+        0,
+        6,
+        0x03,
+        MODES_PRIUS_ODO_TIMER,
+    ),
+    prius_a8(
+        "METER",
+        0x7C0,
+        0x7C8,
+        None,
+        "beeps",
+        "headlight-reminder-beep",
+        "Headlights Left On Warning Buzzer",
+        0xA1,
+        0,
+        3,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "METER",
+        0x7C0,
+        0x7C8,
+        None,
+        "beeps",
+        "key-reminder-speed",
+        "Key-In-Ignition Warning Chime Speed",
+        0xA1,
+        0,
+        4,
+        0x03,
+        MODES_PRIUS_KEY_REMINDER_SPEED,
+    ),
+    // --- Main Body (0x750:40 -> 0x758:40, Extended ISO-TP) ---
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "lights",
+        "interior-light-timer",
+        "Interior Dome Light Fade-Out Timer",
+        0x12,
+        0,
+        6,
+        0x03,
+        MODES_PRIUS_INTERIOR_LIGHT_TIMER,
+    ),
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "lights",
+        "interior-light-ig-off",
+        "Interior Lights On After Ignition Off",
+        0x12,
+        0,
+        5,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "lights",
+        "interior-light-unlock",
+        "Interior Lights On When Doors Unlocked",
+        0x12,
+        0,
+        4,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "lights",
+        "interior-light-approach",
+        "Interior Lights On Smart Key Approach",
+        0x12,
+        0,
+        3,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "lights",
+        "console-light-dim-dr",
+        "Dim Door Handle & Console Lights in D/R",
+        0x12,
+        1,
+        6,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "lights",
+        "footwell-light",
+        "Interior Footwell Illumination",
+        0x12,
+        1,
+        5,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "locks",
+        "wireless-door-lock",
+        "Wireless Remote Key Door Locking",
+        0x14,
+        0,
+        7,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "lights",
+        "lock-hazard-blink",
+        "Hazard Turn-Signal Blink On Lock/Unlock",
+        0x14,
+        0,
+        3,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "beeps",
+        "open-door-lock-beep",
+        "Warning Beep When Locking With Open Door",
+        0x14,
+        0,
+        1,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "MAIN_BODY",
+        0x750,
+        0x758,
+        Some(0x40),
+        "locks",
+        "auto-relock-timer",
+        "Auto Re-Lock Timer If No Door Opened",
+        0x14,
+        1,
+        0,
+        0x03,
+        MODES_PRIUS_RELOCK_TIMER,
+    ),
+    // --- Smart Key (0x750:B5 -> 0x758:B5, Extended ISO-TP) ---
+    prius_a8(
+        "SMART_KEY",
+        0x750,
+        0x758,
+        Some(0xB5),
+        "locks",
+        "smart-start-zone",
+        "Smart Key Cabin Zone To Allow READY/Start",
+        0x11,
+        0,
+        4,
+        0x01,
+        MODES_PRIUS_START_ZONE,
+    ),
+    prius_a8(
+        "SMART_KEY",
+        0x750,
+        0x758,
+        Some(0xB5),
+        "locks",
+        "smart-relock-delay",
+        "Smart Key Door Handle Lock-to-Unlock Lockout",
+        0x11,
+        0,
+        2,
+        0x03,
+        MODES_PRIUS_SMART_RELOCK_DELAY,
+    ),
+    prius_a8(
+        "SMART_KEY",
+        0x750,
+        0x758,
+        Some(0xB5),
+        "locks",
+        "smart-rear-glass",
+        "Keyless Rear Glass / Hatch Release",
+        0x11,
+        1,
+        4,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "SMART_KEY",
+        0x750,
+        0x758,
+        Some(0xB5),
+        "beeps",
+        "key-low-battery-warn",
+        "Smart Key Fob Low Battery Warning",
+        0x12,
+        1,
+        7,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "SMART_KEY",
+        0x750,
+        0x758,
+        Some(0xB5),
+        "beeps",
+        "key-left-in-car-beep",
+        "Warning Beep When Key Left Inside Car",
+        0x12,
+        1,
+        5,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    prius_a8(
+        "SMART_KEY",
+        0x750,
+        0x758,
+        Some(0xB5),
+        "beeps",
+        "key-out-ig-on-beep",
+        "Warning Beep When Key Taken Out While IG-ON",
+        0x12,
+        1,
+        4,
+        0x01,
+        MODES_OFF0_ON1,
+    ),
+    // --- Climate Control / A/C (0x7C4 -> 0x7CC) ---
+    prius_a8(
+        "AC",
+        0x7C4,
+        0x7CC,
+        None,
+        "hvac",
+        "ac-auto-recirc",
+        "Auto Air Recirculation When A/C Turns On",
+        0x81,
+        0,
+        7,
+        0x01,
+        MODES_ON0_OFF1,
+    ),
+    prius_a8(
+        "AC",
+        0x7C4,
+        0x7CC,
+        None,
+        "hvac",
+        "defrost-fan-boost",
+        "Auto-Increase Blower Speed On Front Defroster",
+        0x81,
+        2,
+        2,
+        0x01,
+        MODES_ON0_OFF1,
+    ),
+    prius_a8(
+        "AC",
+        0x7C4,
+        0x7CC,
+        None,
+        "hvac",
+        "ac-auto-footwell",
+        "Open Footwell Airflow In AUTO Mode",
+        0x81,
+        2,
+        0,
+        0x01,
+        MODES_ON0_OFF1,
+    ),
+    prius_a8(
+        "AC",
+        0x7C4,
+        0x7CC,
+        None,
+        "hvac",
+        "ac-eco-mode",
+        "Climate Control ECO Mode",
+        0x81,
+        3,
+        3,
+        0x01,
+        MODES_ON0_OFF1,
+    ),
+    prius_a8(
+        "AC",
+        0x7C4,
+        0x7CC,
+        None,
+        "hvac",
+        "cabin-temp-offset",
+        "Cabin Temperature Dial Calibration (-3C..+3C)",
+        0x82,
+        0,
+        1,
+        0x7F,
+        MODES_PRIUS_TEMP_OFFSET,
+    ),
+    prius_a8(
+        "AC",
+        0x7C4,
+        0x7CC,
+        None,
+        "hvac",
+        "ac-fan-ramp",
+        "Blower Fan Ramp-Up Speed To Target",
+        0x82,
+        1,
+        5,
+        0x07,
+        MODES_PRIUS_FAN_RAMP,
+    ),
 ];
 
 /// Iterate all verified comfort customization settings for a garage vehicle.
@@ -1173,5 +1799,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn toyota_a8_mask_expand_compress_and_prius_plus_roundtrip() {
+        // Real 2014 ZVW40 AC 0x7C4 A8 03 mask for LID 0x81: 80 00 05 0C (byte 1 is 0x00!)
+        let ac_a803 = [
+            0xE8, 0x03, 0x81, 0x04, 0x80, 0x00, 0x05, 0x0C, 0x82, 0x04, 0xFE, 0xF8, 0x00, 0x00,
+        ];
+        let mask81 = find_toyota_a8_mask(&ac_a803, 0x81).unwrap();
+        assert_eq!(mask81, &[0x80, 0x00, 0x05, 0x0C]);
+
+        // Live wire 21 81 = 00 04 08 (3 bytes) expands to 00 00 04 08 (4 bytes)
+        let mut expanded = [0u8; 8];
+        let n = toyota_expand_for_a8_mask(&[0x00, 0x04, 0x08], mask81, &mut expanded).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(&expanded[..4], &[0x00, 0x00, 0x04, 0x08]);
+
+        let recirc = lookup_comfort_setting(GarageVehicle::PriusPlus, "ac-auto-recirc").unwrap();
+        let boost = lookup_comfort_setting(GarageVehicle::PriusPlus, "defrost-fan-boost").unwrap();
+        let eco = lookup_comfort_setting(GarageVehicle::PriusPlus, "ac-eco-mode").unwrap();
+        assert!(toyota_a8_supports_bitfield(mask81, &recirc.read.unwrap()));
+        assert!(toyota_a8_supports_bitfield(mask81, &boost.read.unwrap()));
+        assert!(toyota_a8_supports_bitfield(mask81, &eco.read.unwrap()));
+        assert_eq!(recirc.decode_mode(&expanded[..4]).unwrap().slug, "on");
+        assert_eq!(boost.decode_mode(&expanded[..4]).unwrap().slug, "off");
+        assert_eq!(eco.decode_mode(&expanded[..4]).unwrap().slug, "off");
+
+        // Turn auto-recirc OFF -> expanded becomes 80 00 04 08 -> compresses back to 80 04 08
+        let off = recirc.find_mode("off").unwrap();
+        assert!(recirc.read.unwrap().apply(&mut expanded[..4], off.write_val));
+        assert_eq!(&expanded[..4], &[0x80, 0x00, 0x04, 0x08]);
+        let mut wire = [0u8; 8];
+        let wn = toyota_compress_for_a8_mask(&expanded[..4], mask81, &mut wire).unwrap();
+        assert_eq!(&wire[..wn], &[0x80, 0x04, 0x08]);
+
+        // Verify Main Body 750:40 21 12 (mask F8 60 00 00, wire 78 60 -> 15s -> 38 60 00 00)
+        let mb_mask12 = [0xF8, 0x60, 0x00, 0x00];
+        let n12 = toyota_expand_for_a8_mask(&[0x78, 0x60], &mb_mask12, &mut expanded).unwrap();
+        assert_eq!(&expanded[..n12], &[0x78, 0x60, 0x00, 0x00]);
+        let timer =
+            lookup_comfort_setting(GarageVehicle::PriusPlus, "interior-light-timer").unwrap();
+        assert_eq!(timer.decode_mode(&expanded[..n12]).unwrap().slug, "7.5s");
+        let s15 = timer.find_mode("15s").unwrap();
+        assert!(timer.read.unwrap().apply(&mut expanded[..n12], s15.write_val));
+        assert_eq!(&expanded[..n12], &[0x38, 0x60, 0x00, 0x00]);
+
+        // Verify Meter 7C0 21 A7 (60 -> passenger off -> 20)
+        let mut a7 = [0x60u8];
+        let drv = lookup_comfort_setting(GarageVehicle::PriusPlus, "driver-seatbelt-beep").unwrap();
+        let pas =
+            lookup_comfort_setting(GarageVehicle::PriusPlus, "passenger-seatbelt-beep").unwrap();
+        let rear = lookup_comfort_setting(GarageVehicle::PriusPlus, "rear-seatbelt-beep").unwrap();
+        assert_eq!(drv.decode_mode(&a7).unwrap().slug, "off");
+        assert_eq!(pas.decode_mode(&a7).unwrap().slug, "on");
+        assert_eq!(rear.decode_mode(&a7).unwrap().slug, "on");
+        assert!(pas.read.unwrap().apply(&mut a7, pas.find_mode("off").unwrap().write_val));
+        assert_eq!(a7, [0x20]);
     }
 }

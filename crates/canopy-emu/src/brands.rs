@@ -1011,6 +1011,76 @@ fn build_toyota_prius_plus() -> VehicleEmulator {
             .insert(0x49, 1200u16.to_be_bytes().to_vec());
         hvac_ecu.kwp_locals.insert(0x4B, vec![105]);
         hvac_ecu.kwp_locals.insert(0x53, vec![90]);
+        // Hardware-verified ZVW40 Climate Control A8 03 customize masks + defaults
+        hvac_ecu.toyota_a8.insert(
+            0x03,
+            vec![
+                0x81, 0x04, 0x80, 0x00, 0x05, 0x0C, 0x82, 0x04, 0xFE, 0xF8, 0x00, 0x00, 0x84, 0x04,
+                0x00, 0x00, 0x01, 0x00,
+            ],
+        );
+        hvac_ecu.kwp_locals.insert(0x81, vec![0x00, 0x04, 0x08]);
+        hvac_ecu.kwp_locals.insert(0x82, vec![0x10, 0x20]);
+        hvac_ecu.kwp_locals.insert(0x84, vec![0x01]);
+    }
+    if let Some(ipc_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "IPC") {
+        // Hardware-verified ZVW40 Combination Meter (0x7C0) A8 03 customize masks + defaults
+        ipc_ecu.toyota_a8.insert(
+            0x03,
+            vec![
+                0xA1, 0x01, 0x38, 0xA7, 0x01, 0xE0, 0xAC, 0x01, 0xC0, 0xAE, 0x01, 0xC0,
+            ],
+        );
+        ipc_ecu.kwp_locals.insert(0xA1, vec![0x18]);
+        ipc_ecu.kwp_locals.insert(0xA7, vec![0x60]);
+        ipc_ecu.kwp_locals.insert(0xAC, vec![0x40]);
+        ipc_ecu.kwp_locals.insert(0xAE, vec![0x00]);
+    }
+    // Hardware-verified Toyota 0x750 -> 0x758 Extended ISO-TP Body ECUs (Main Body 0x40, Smart Key 0xB5)
+    {
+        let mut main_body = crate::ecu::EcuNode::from_config(std_ecu(
+            "MAIN_BODY",
+            "Main Body ECU (0x750:40)",
+            "body",
+            hs,
+            0x750,
+            0x758,
+            vin,
+            vec![],
+        ));
+        main_body.ext_addr = Some(0x40);
+        main_body.toyota_a8.insert(
+            0x03,
+            vec![
+                0x11, 0x04, 0x00, 0x00, 0x00, 0x00, 0x12, 0x04, 0xF8, 0x60, 0x00, 0x00, 0x14, 0x04,
+                0x8A, 0x03, 0x00, 0xF0,
+            ],
+        );
+        main_body.kwp_locals.insert(0x12, vec![0x78, 0x60]);
+        main_body.kwp_locals.insert(0x14, vec![0x8A, 0x00, 0x00]);
+        veh.ecus.push(main_body);
+
+        let mut smart_key = crate::ecu::EcuNode::from_config(std_ecu(
+            "SMART_KEY",
+            "Certification / Smart Key ECU (0x750:B5)",
+            "body",
+            hs,
+            0x750,
+            0x758,
+            vin,
+            vec![],
+        ));
+        smart_key.ext_addr = Some(0xB5);
+        smart_key.toyota_a8.insert(
+            0x03,
+            vec![
+                0x11, 0x06, 0x3C, 0x30, 0x00, 0x00, 0x00, 0x00, 0x12, 0x06, 0x20, 0xF0, 0x00, 0x00,
+                0x00, 0x00,
+            ],
+        );
+        smart_key.kwp_locals.insert(0x11, vec![0x18, 0x00]);
+        smart_key.kwp_locals.insert(0x12, vec![0x20, 0xF0]);
+        veh.ecus.push(smart_key);
     }
     if let Some(abs_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "ABS") {
         // 3-way verified (priuscan MIT + OBDb Toyota-Prius-v + Car Scanner):

@@ -27,8 +27,9 @@ pub use builtin::{
     lookup_mode01_pid, lookup_mode06_mid, lookup_mode09_infotype, lookup_standard_dtc,
 };
 pub use customize::{
-    COMFORT_SETTINGS, ComfortSettingSpec, CustomizeMode, KwpBitfieldRead, comfort_settings_for,
-    lookup_comfort_setting,
+    COMFORT_SETTINGS, ComfortSettingSpec, ComfortWriteStyle, CustomizeMode, KwpBitfieldRead,
+    comfort_settings_for, find_toyota_a8_mask, lookup_comfort_setting,
+    toyota_a8_supports_bitfield, toyota_compress_for_a8_mask, toyota_expand_for_a8_mask,
 };
 pub use garage::{
     GARAGE_PASSIVE_SIGNALS, GARAGE_SIGNALS, GarageSignalSpec, GarageVehicle, JlrCcfReassembler,

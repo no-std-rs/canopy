@@ -27,7 +27,8 @@ use std::{
 use canopy_adapters::{SerialElm327Bus, TcpElm327Bus};
 use canopy_db::{
     ComfortSettingSpec, CustomizeMode, FeatureOptionSpec, GarageVehicle, OptionStorage,
-    comfort_settings_for, lookup_comfort_setting, options_for_brand,
+    comfort_settings_for, find_toyota_a8_mask, lookup_comfort_setting, options_for_brand,
+    toyota_a8_supports_bitfield, toyota_expand_for_a8_mask,
 };
 use canopy_emu::{EmulatorMode, VehicleEmulator, build_brand_vehicle};
 use canopy_proto::{Brand, CanId, LinkProtocol};
@@ -36,6 +37,13 @@ use canopy_proto::{Brand, CanId, LinkProtocol};
 pub trait DiagBus {
     fn set_isotp_pair(&mut self, tx: CanId, rx: Option<CanId>) -> Result<(), String>;
     fn exchange(&mut self, target: CanId, payload: &[u8]) -> Result<Vec<(CanId, Vec<u8>)>, String>;
+    fn exchange_extended(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        ext_addr: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, String>;
 }
 
 struct EmuDiagBus(VehicleEmulator);
@@ -52,6 +60,20 @@ impl DiagBus for EmuDiagBus {
             .map(|r| (r.response_id, r.payload))
             .collect())
     }
+
+    fn exchange_extended(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        ext_addr: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        let _ = rx;
+        Ok(self
+            .0
+            .exchange_extended_pdu(CanId::Standard(tx), ext_addr, payload)
+            .map(|r| r.payload))
+    }
 }
 
 struct TcpDiagBus(TcpElm327Bus);
@@ -63,6 +85,16 @@ impl DiagBus for TcpDiagBus {
 
     fn exchange(&mut self, target: CanId, payload: &[u8]) -> Result<Vec<(CanId, Vec<u8>)>, String> {
         self.0.exchange_pdu(target, payload)
+    }
+
+    fn exchange_extended(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        ext_addr: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.0.exchange_extended_isotp(tx, rx, ext_addr, payload)
     }
 }
 
@@ -76,13 +108,26 @@ impl DiagBus for SerialDiagBus {
     fn exchange(&mut self, target: CanId, payload: &[u8]) -> Result<Vec<(CanId, Vec<u8>)>, String> {
         self.0.exchange_pdu(target, payload)
     }
+
+    fn exchange_extended(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        ext_addr: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.0.exchange_extended_isotp(tx, rx, ext_addr, payload)
+    }
 }
 
 /// Target resolved from the CLI `<vehicle|brand|generic>` argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CustomizeTarget {
-    /// Dedicated 5-ECU Nissan Leaf ZE1 comfort catalog (59 multi-mode KWP2000 settings).
+    /// Dedicated 5-ECU Nissan Leaf ZE1 comfort catalog (73 multi-mode KWP2000 settings).
     LeafZe1,
+    /// Dedicated 4-ECU Toyota Prius+ (ZVW40) A8 03 catalog (29 hardware-verified settings
+    /// across METER 0x7C0, AC 0x7C4, MAIN_BODY 0x750:40, and SMART_KEY 0x750:B5).
+    PriusPlus,
     /// Generic multi-brand catalog backed by `canopy_db::FEATURE_OPTIONS` (+ `--set-raw`).
     Brand(Brand),
 }
@@ -91,8 +136,8 @@ impl CustomizeTarget {
     pub fn parse(slug: &str) -> Option<Self> {
         match slug.to_ascii_lowercase().as_str() {
             "leaf-ze1" | "leaf" | "ze1" | "nissan" => Some(Self::LeafZe1),
+            "prius-plus" | "prius+" | "priusv" | "zvw40" => Some(Self::PriusPlus),
             "lr4" | "disco4" | "discovery4" | "l319" => Some(Self::Brand(Brand::Jlr)),
-            "prius-plus" | "prius+" | "priusv" | "zvw40" => Some(Self::Brand(Brand::Toyota)),
             "generic" | "obd" | "generic-obd" => Some(Self::Brand(Brand::GenericObd)),
             other => Brand::from_slug(other).map(Self::Brand),
         }
@@ -101,6 +146,7 @@ impl CustomizeTarget {
     pub fn slug(self) -> &'static str {
         match self {
             Self::LeafZe1 => "leaf-ze1",
+            Self::PriusPlus => "prius-plus",
             Self::Brand(b) => b.slug(),
         }
     }
@@ -108,6 +154,7 @@ impl CustomizeTarget {
     pub fn brand(self) -> Brand {
         match self {
             Self::LeafZe1 => Brand::Nissan,
+            Self::PriusPlus => Brand::Toyota,
             Self::Brand(b) => b,
         }
     }
@@ -115,6 +162,7 @@ impl CustomizeTarget {
     pub fn title(self) -> &'static str {
         match self {
             Self::LeafZe1 => GarageVehicle::LeafZe1.title(),
+            Self::PriusPlus => GarageVehicle::PriusPlus.title(),
             Self::Brand(b) => b.display_name(),
         }
     }
@@ -582,6 +630,7 @@ pub fn verify_parked_safety_gate(
 ) -> Result<SafetySnapshot, String> {
     match target {
         CustomizeTarget::LeafZe1 => verify_leaf_ze1_parked_safety_gate(bus),
+        CustomizeTarget::PriusPlus => verify_generic_parked_safety_gate(bus, Brand::Toyota, false),
         CustomizeTarget::Brand(b) => verify_generic_parked_safety_gate(bus, b, is_29bit),
     }
 }
@@ -1184,6 +1233,256 @@ pub fn execute_brand_option_writes(
     Ok((safety, outcomes))
 }
 
+fn exchange_maybe_ext(
+    bus: &mut dyn DiagBus,
+    tx: u16,
+    rx: u16,
+    ext_addr: Option<u8>,
+    req: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    match ext_addr {
+        Some(ext) => bus.exchange_extended(tx, rx, ext, req),
+        None => exchange_one(bus, tx, rx, req),
+    }
+}
+
+type ToyotaA8Cache = BTreeMap<(u16, Option<u8>), Vec<u8>>;
+type ToyotaBlockCache = BTreeMap<(u16, Option<u8>, u8), Vec<u8>>;
+
+fn read_toyota_a803_and_blocks(
+    bus: &mut dyn DiagBus,
+    vehicle: GarageVehicle,
+) -> (ToyotaA8Cache, ToyotaBlockCache) {
+    let mut a8_cache: BTreeMap<(u16, Option<u8>), Vec<u8>> = BTreeMap::new();
+    let mut expanded_cache: BTreeMap<(u16, Option<u8>, u8), Vec<u8>> = BTreeMap::new();
+    for spec in comfort_settings_for(vehicle) {
+        let Some(rd) = spec.read else { continue };
+        let ecu_key = (spec.tx_id, spec.ext_addr);
+        if let std::collections::btree_map::Entry::Vacant(e) = a8_cache.entry(ecu_key)
+            && let Ok(Some(resp)) =
+                exchange_maybe_ext(bus, spec.tx_id, spec.rx_id, spec.ext_addr, &[0xA8, 0x03])
+            && resp.len() >= 2
+            && resp[0] == 0xE8
+            && resp[1] == 0x03
+        {
+            e.insert(resp);
+        }
+        let block_key = (spec.tx_id, spec.ext_addr, rd.read_lid);
+        if let std::collections::btree_map::Entry::Vacant(e) = expanded_cache.entry(block_key)
+            && let Ok(Some(resp)) = exchange_maybe_ext(
+                bus,
+                spec.tx_id,
+                spec.rx_id,
+                spec.ext_addr,
+                &[0x21, rd.read_lid],
+            )
+            && resp.len() >= 2
+            && resp[0] == 0x61
+            && resp[1] == rd.read_lid
+        {
+            let wire = &resp[2..];
+            if let Some(a8_pdu) = a8_cache.get(&ecu_key)
+                && let Some(mask) = find_toyota_a8_mask(a8_pdu, rd.read_lid)
+            {
+                let mut exp = vec![0u8; mask.len()];
+                if toyota_expand_for_a8_mask(wire, mask, &mut exp).is_some() {
+                    e.insert(exp);
+                    continue;
+                }
+            }
+            e.insert(wire.to_vec());
+        }
+    }
+    (a8_cache, expanded_cache)
+}
+
+fn toyota_setting_supported(
+    spec: &ComfortSettingSpec,
+    a8_cache: &BTreeMap<(u16, Option<u8>), Vec<u8>>,
+) -> bool {
+    let Some(rd) = spec.read else { return false };
+    let Some(a8_pdu) = a8_cache.get(&(spec.tx_id, spec.ext_addr)) else {
+        return true; // If A8 03 unavailable, don't falsely hide readable blocks
+    };
+    let Some(mask) = find_toyota_a8_mask(a8_pdu, rd.read_lid) else {
+        return false;
+    };
+    toyota_a8_supports_bitfield(mask, &rd)
+}
+
+fn decode_toyota_from_cache(
+    spec: &ComfortSettingSpec,
+    a8_cache: &BTreeMap<(u16, Option<u8>), Vec<u8>>,
+    expanded_cache: &BTreeMap<(u16, Option<u8>, u8), Vec<u8>>,
+) -> Option<String> {
+    if !toyota_setting_supported(spec, a8_cache) {
+        return Some("(unsupported)".to_string());
+    }
+    let rd = spec.read?;
+    let body = expanded_cache.get(&(spec.tx_id, spec.ext_addr, rd.read_lid))?;
+    spec.decode_mode(body)
+        .map(|m| m.slug.to_string())
+        .or_else(|| spec.decode_raw(body).map(|r| format!("0x{r:02X}")))
+}
+
+/// Execute Toyota `A8 03` Read-Modify-Write comfort updates (Prius+ ZVW40) across both standard
+/// 11-bit ECUs (`0x7C0` Meter, `0x7C4` AC) and extended ISO-TP Body ECUs (`0x750:40`, `0x750:B5`).
+pub fn execute_toyota_a8_writes(
+    bus: &mut dyn DiagBus,
+    vehicle: GarageVehicle,
+    requests: &[(&'static ComfortSettingSpec, &'static CustomizeMode)],
+    backup_path: &Path,
+) -> Result<(SafetySnapshot, Vec<WriteOutcome>), String> {
+    let safety = verify_generic_parked_safety_gate(bus, Brand::Toyota, false)?;
+
+    // 1. Read A8 03 masks and current 21 <lid> blocks, and persist a v2 pre-write backup
+    let (a8_cache, mut expanded_cache) = read_toyota_a803_and_blocks(bus, vehicle);
+    let mut backup_entries = Vec::new();
+    let mut seen_blocks: BTreeMap<(u16, Option<u8>, u8), bool> = BTreeMap::new();
+    for &(spec, _) in requests {
+        let Some(rd) = spec.read else { continue };
+        let bkey = (spec.tx_id, spec.ext_addr, rd.read_lid);
+        if seen_blocks.insert(bkey, true).is_none()
+            && let Some(exp) = expanded_cache.get(&bkey)
+        {
+            let id_hex = match spec.ext_addr {
+                Some(ext) => format!("{ext:02X}:{:02X}", rd.read_lid),
+                None => format!("{:02X}", rd.read_lid),
+            };
+            backup_entries.push(GenericBackupEntry {
+                ecu_name: spec.ecu_name.to_string(),
+                tx_id: CanId::Standard(spec.tx_id),
+                rx_id: Some(CanId::Standard(spec.rx_id)),
+                protocol: "toyota-a8".to_string(),
+                id_hex,
+                raw_hex: bytes_to_hex(exp),
+            });
+        }
+    }
+    if !backup_entries.is_empty() {
+        write_generic_backup_file(backup_path, vehicle.slug(), &backup_entries)?;
+    }
+
+    // 2. Patch and write each requested setting (preserving earlier mutations in the same block)
+    let mut outcomes = Vec::with_capacity(requests.len());
+    for &(spec, mode) in requests {
+        let Some(rd) = spec.read else {
+            outcomes.push(WriteOutcome {
+                ecu_name: spec.ecu_name.to_string(),
+                key: spec.key.to_string(),
+                write_pdu: Vec::new(),
+                target_slug: mode.slug.to_string(),
+                before_slug: None,
+                after_slug: None,
+                status: "Missing read/bitfield descriptor".to_string(),
+                ok: false,
+            });
+            continue;
+        };
+        let bkey = (spec.tx_id, spec.ext_addr, rd.read_lid);
+        let before_slug = decode_toyota_from_cache(spec, &a8_cache, &expanded_cache);
+        if !toyota_setting_supported(spec, &a8_cache) {
+            outcomes.push(WriteOutcome {
+                ecu_name: spec.ecu_name.to_string(),
+                key: spec.key.to_string(),
+                write_pdu: Vec::new(),
+                target_slug: mode.slug.to_string(),
+                before_slug,
+                after_slug: None,
+                status: "Unsupported by ECU A8 03 mask".to_string(),
+                ok: false,
+            });
+            continue;
+        }
+        let Some(mut expanded) = expanded_cache.get(&bkey).cloned() else {
+            outcomes.push(WriteOutcome {
+                ecu_name: spec.ecu_name.to_string(),
+                key: spec.key.to_string(),
+                write_pdu: Vec::new(),
+                target_slug: mode.slug.to_string(),
+                before_slug,
+                after_slug: None,
+                status: format!("Could not read 21 {:02X} from {}", rd.read_lid, spec.ecu_name),
+                ok: false,
+            });
+            continue;
+        };
+        rd.apply(&mut expanded, mode.write_val);
+
+        let mut wpdu = Vec::with_capacity(2 + expanded.len());
+        wpdu.push(0x3B);
+        wpdu.push(spec.write_lid);
+        wpdu.extend_from_slice(&expanded);
+
+        let resp = exchange_maybe_ext(bus, spec.tx_id, spec.rx_id, spec.ext_addr, &wpdu)?;
+        let (ok, mut status) = match resp {
+            Some(r) if r.len() >= 2 && r[0] == 0x7B && r[1] == spec.write_lid => {
+                expanded_cache.insert(bkey, expanded.clone());
+                (true, format!("OK (7B {:02X})", spec.write_lid))
+            }
+            Some(r) if r.len() >= 3 && r[0] == 0x7F => {
+                let nrc = r[2];
+                (false, format!("NRC 0x{nrc:02X} ({})", nrc_name(nrc)))
+            }
+            Some(r) => (false, format!("Unexpected reply {}", bytes_to_hex(&r))),
+            None => (false, "No response (timeout)".to_string()),
+        };
+
+        // Read back and verify against expanded A8 03 mask
+        let after_slug = if ok {
+            if let Ok(Some(rb)) = exchange_maybe_ext(
+                bus,
+                spec.tx_id,
+                spec.rx_id,
+                spec.ext_addr,
+                &[0x21, rd.read_lid],
+            ) && rb.len() >= 2
+                && rb[0] == 0x61
+                && rb[1] == rd.read_lid
+            {
+                let wire = &rb[2..];
+                let verified_exp = if let Some(a8_pdu) = a8_cache.get(&(spec.tx_id, spec.ext_addr))
+                    && let Some(mask) = find_toyota_a8_mask(a8_pdu, rd.read_lid)
+                {
+                    let mut v = vec![0u8; mask.len()];
+                    let _ = toyota_expand_for_a8_mask(wire, mask, &mut v);
+                    v
+                } else {
+                    wire.to_vec()
+                };
+                expanded_cache.insert(bkey, verified_exp.clone());
+                let decoded = spec
+                    .decode_mode(&verified_exp)
+                    .map(|m| m.slug.to_string())
+                    .or_else(|| spec.decode_raw(&verified_exp).map(|r| format!("0x{r:02X}")));
+                if decoded.as_deref() == Some(mode.slug) {
+                    status = format!("OK (verified 21 {:02X} = {})", rd.read_lid, mode.slug);
+                } else if let Some(ref got) = decoded {
+                    status = format!("ACK 7B {:02X} (readback={got})", spec.write_lid);
+                }
+                decoded
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        outcomes.push(WriteOutcome {
+            ecu_name: spec.ecu_name.to_string(),
+            key: spec.key.to_string(),
+            write_pdu: wpdu,
+            target_slug: mode.slug.to_string(),
+            before_slug,
+            after_slug,
+            status,
+            ok,
+        });
+    }
+
+    Ok((safety, outcomes))
+}
+
 /// Execute generic raw comfort/routine writes (`0x3B`, `0x2E`, `0x31 0x01`) to an explicit `(tx, rx, session)` ECU.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_raw_writes(
@@ -1191,19 +1490,34 @@ pub fn execute_raw_writes(
     target: CustomizeTarget,
     ecu_tx: CanId,
     ecu_rx: Option<CanId>,
+    ext_addr: Option<u8>,
     session_sub: u8,
     writes: &[RawWriteSpec],
     backup_path: &Path,
 ) -> Result<(SafetySnapshot, Vec<WriteOutcome>), String> {
     let is_29bit = matches!(ecu_tx, CanId::Extended(_));
     let mut safety = verify_parked_safety_gate(bus, target, is_29bit)?;
+    let send_raw_pdu = |bus: &mut dyn DiagBus, req: &[u8]| -> Result<Option<Vec<u8>>, String> {
+        if let Some(ext) = ext_addr {
+            let CanId::Standard(tx11) = ecu_tx else {
+                return Err("--ext-addr is only supported with 11-bit standard CAN IDs".to_string());
+            };
+            let rx11 = match ecu_rx {
+                Some(CanId::Standard(r)) => r,
+                _ => tx11.wrapping_add(8),
+            };
+            bus.exchange_extended(tx11, rx11, ext, req)
+        } else {
+            exchange_one_id(bus, ecu_tx, ecu_rx, req)
+        }
+    };
 
     // 1. Best-effort snapshot read of every target DID/LID before mutating
     let mut backup_entries = Vec::new();
     let mut before_map: Vec<Option<String>> = Vec::with_capacity(writes.len());
     for w in writes {
         let before = if let Some(r_pdu) = w.read_pdu() {
-            exchange_one_id(bus, ecu_tx, ecu_rx, &r_pdu)?
+            send_raw_pdu(bus, &r_pdu)?
                 .filter(|r| r.len() > w.read_header_len() && r[0] == w.read_pos_sid())
                 .map(|r| bytes_to_hex(&r[w.read_header_len()..]))
         } else {
@@ -1232,7 +1546,7 @@ pub fn execute_raw_writes(
 
     // 2. Best-effort diagnostic session switch (pass `--session 0x00` to skip)
     if session_sub != 0x00
-        && let Some(resp) = exchange_one_id(bus, ecu_tx, ecu_rx, &[0x10, session_sub])?
+        && let Some(resp) = send_raw_pdu(bus, &[0x10, session_sub])?
         && (resp.len() < 2 || resp[0] != 0x50)
     {
         safety.warnings.push(format!(
@@ -1247,7 +1561,7 @@ pub fn execute_raw_writes(
     for (idx, w) in writes.iter().enumerate() {
         let wpdu = w.write_pdu();
         let ack = w.expected_ack_prefix();
-        let resp = exchange_one_id(bus, ecu_tx, ecu_rx, &wpdu)?;
+        let resp = send_raw_pdu(bus, &wpdu)?;
         let (ok, mut status) = match resp {
             Some(r) if r.starts_with(&ack) => (true, format!("OK ({})", bytes_to_hex(&r))),
             Some(r) if r.len() >= 3 && r[0] == 0x7F => {
@@ -1259,7 +1573,7 @@ pub fn execute_raw_writes(
         };
 
         let after = if ok && let Some(r_pdu) = w.read_pdu() {
-            exchange_one_id(bus, ecu_tx, ecu_rx, &r_pdu)?
+            send_raw_pdu(bus, &r_pdu)?
                 .filter(|r| r.len() > w.read_header_len() && r[0] == w.read_pos_sid())
                 .map(|r| bytes_to_hex(&r[w.read_header_len()..]))
         } else {
@@ -1279,7 +1593,10 @@ pub fn execute_raw_writes(
             status = format!("OK (verified = {target_hex})");
         }
         outcomes.push(WriteOutcome {
-            ecu_name: format_can_id(ecu_tx),
+            ecu_name: match ext_addr {
+                Some(ext) => format!("{}:{ext:02X}", format_can_id(ecu_tx)),
+                None => format_can_id(ecu_tx),
+            },
             key: w.key_name(),
             write_pdu: wpdu,
             target_slug: target_hex,
@@ -1292,7 +1609,7 @@ pub fn execute_raw_writes(
 
     if session_sub != 0x00 {
         let default_sess = if session_sub == 0xC0 { 0x81 } else { 0x01 };
-        let _ = exchange_one_id(bus, ecu_tx, ecu_rx, &[0x10, default_sess]);
+        let _ = send_raw_pdu(bus, &[0x10, default_sess]);
     }
 
     Ok((safety, outcomes))
@@ -1307,7 +1624,7 @@ fn print_customize_usage() {
         "  canopy customize <target> --set <key=mode|on|off> [--set ...] [--backup FILE] [--dry-run] [--elm-tcp ADDR | --elm-serial PATH] [--json]"
     );
     println!(
-        "  canopy customize <target> --ecu-tx 0x745 [--ecu-rx 0x765] [--session 0xC0|0x03|0x00] --set-raw <kwp:LID=HEX|uds:DID=HEX|routine:RID[=HEX]> [--backup FILE] [--dry-run] [--elm-tcp ADDR]"
+        "  canopy customize <target> --ecu-tx 0x745 [--ecu-rx 0x765] [--ext-addr 0x40] [--session 0xC0|0x03|0x00] --set-raw <kwp:LID=HEX|uds:DID=HEX|routine:RID[=HEX]> [--backup FILE] [--dry-run] [--elm-tcp ADDR]"
     );
     println!(
         "  canopy customize <target> --restore <BACKUP.json> [--backup FILE] [--dry-run] [--elm-tcp ADDR | --elm-serial PATH] [--json]"
@@ -1316,8 +1633,9 @@ fn print_customize_usage() {
     println!("Targets:");
     println!("  leaf-ze1   73 multi-mode settings across BCM, HVAC, SONAR_C, AVM, VSP");
     println!(
-        "  <brand>    Any of all 28 brands (lr4/jlr, prius-plus/toyota, bmw, vag, ford, generic, ...)"
+        "  prius-plus 29 A8 03 settings across METER (7C0), AC (7C4), MAIN_BODY (750:40), SMART_KEY (750:B5)"
     );
+    println!("  <brand>    Any of all 28 brands (lr4/jlr, toyota, bmw, vag, ford, generic, ...)");
     println!();
     println!("Safety:");
     println!("  - Without --elm-tcp / --elm-serial, runs against the built-in brand emulator.");
@@ -1457,6 +1775,7 @@ pub fn cmd_customize(args: &[String]) -> ExitCode {
     let mut raw_sets: Vec<String> = Vec::new();
     let mut ecu_tx_arg: Option<String> = None;
     let mut ecu_rx_arg: Option<String> = None;
+    let mut ext_addr_arg: Option<u8> = None;
     let mut session_arg: Option<u8> = None;
     let mut backup_path: Option<PathBuf> = None;
     let mut restore_path: Option<PathBuf> = None;
@@ -1500,6 +1819,23 @@ pub fn cmd_customize(args: &[String]) -> ExitCode {
             }
             "--ecu-rx" if i + 1 < args.len() => {
                 ecu_rx_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--ext-addr" if i + 1 < args.len() => {
+                let s = args[i + 1]
+                    .strip_prefix("0x")
+                    .or_else(|| args[i + 1].strip_prefix("0X"))
+                    .unwrap_or(&args[i + 1]);
+                match u8::from_str_radix(s, 16) {
+                    Ok(v) => ext_addr_arg = Some(v),
+                    Err(_) => {
+                        eprintln!(
+                            "Invalid --ext-addr '{}': expected hex byte (e.g. 0x40 or 0xB5)",
+                            args[i + 1]
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
                 i += 2;
             }
             "--session" if i + 1 < args.len() => {
@@ -1618,6 +1954,7 @@ pub fn cmd_customize(args: &[String]) -> ExitCode {
         }
         let default_sess = match parsed.first() {
             Some(RawWriteSpec::Kwp { .. }) if target == CustomizeTarget::LeafZe1 => 0xC0,
+            Some(RawWriteSpec::Kwp { .. }) if target == CustomizeTarget::PriusPlus => 0x00,
             _ => 0x03,
         };
         let session_sub = session_arg.unwrap_or(default_sess);
@@ -1651,6 +1988,7 @@ pub fn cmd_customize(args: &[String]) -> ExitCode {
             target,
             ecu_tx,
             ecu_rx,
+            ext_addr_arg,
             session_sub,
             &parsed,
             &bpath,
@@ -1674,6 +2012,21 @@ pub fn cmd_customize(args: &[String]) -> ExitCode {
     // === Mode 2: Dedicated 5-ECU Nissan Leaf ZE1 Catalog ===
     if target == CustomizeTarget::LeafZe1 {
         return run_leaf_ze1_customize(
+            &mut *bus,
+            is_live,
+            category_filter.as_deref(),
+            ecu_filter.as_deref(),
+            &sets,
+            backup_path,
+            restore_path,
+            dry_run,
+            as_json,
+        );
+    }
+
+    // === Mode 2b: Dedicated 4-ECU Toyota Prius+ (ZVW40) A8 03 Catalog ===
+    if target == CustomizeTarget::PriusPlus {
+        return run_prius_plus_customize(
             &mut *bus,
             is_live,
             category_filter.as_deref(),
@@ -1887,6 +2240,237 @@ fn run_leaf_ze1_customize(
         ))
     });
     match execute_comfort_writes(bus, vehicle, &plan, &bpath) {
+        Ok((safety, outcomes)) => print_outcomes(
+            vehicle.title(),
+            vehicle.slug(),
+            is_live,
+            &bpath,
+            &safety,
+            &outcomes,
+            as_json,
+        ),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prius_plus_customize(
+    bus: &mut dyn DiagBus,
+    is_live: bool,
+    category_filter: Option<&str>,
+    ecu_filter: Option<&str>,
+    sets: &[String],
+    backup_path: Option<PathBuf>,
+    restore_path: Option<PathBuf>,
+    dry_run: bool,
+    as_json: bool,
+) -> ExitCode {
+    let vehicle = GarageVehicle::PriusPlus;
+    let (a8_cache, expanded_cache) = read_toyota_a803_and_blocks(bus, vehicle);
+
+    if sets.is_empty() && restore_path.is_none() {
+        if let Some(ref out_p) = backup_path {
+            let mut entries = Vec::new();
+            for (&(tx, ext, lid), exp) in &expanded_cache {
+                let ecu_name = comfort_settings_for(vehicle)
+                    .find(|s| s.tx_id == tx && s.ext_addr == ext)
+                    .map(|s| s.ecu_name)
+                    .unwrap_or("ECU");
+                let rx = comfort_settings_for(vehicle)
+                    .find(|s| s.tx_id == tx && s.ext_addr == ext)
+                    .map(|s| s.rx_id)
+                    .unwrap_or(tx + 8);
+                let id_hex = match ext {
+                    Some(e) => format!("{e:02X}:{lid:02X}"),
+                    None => format!("{lid:02X}"),
+                };
+                entries.push(GenericBackupEntry {
+                    ecu_name: ecu_name.to_string(),
+                    tx_id: CanId::Standard(tx),
+                    rx_id: Some(CanId::Standard(rx)),
+                    protocol: "toyota-a8".to_string(),
+                    id_hex,
+                    raw_hex: bytes_to_hex(exp),
+                });
+            }
+            if let Err(e) = write_generic_backup_file(out_p, vehicle.slug(), &entries) {
+                eprintln!("Backup write failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        let specs: Vec<&ComfortSettingSpec> = comfort_settings_for(vehicle)
+            .filter(|s| category_filter.map(|c| s.category == c).unwrap_or(true))
+            .filter(|s| {
+                ecu_filter
+                    .map(|e| s.ecu_name.eq_ignore_ascii_case(e))
+                    .unwrap_or(true)
+            })
+            .collect();
+        if as_json {
+            let rows: Vec<String> = specs
+                .iter()
+                .map(|s| {
+                    let cur = decode_toyota_from_cache(s, &a8_cache, &expanded_cache)
+                        .map(|v| format!("\"{v}\""))
+                        .unwrap_or_else(|| "null".to_string());
+                    let modes_j: Vec<String> =
+                        s.modes.iter().map(|m| format!("\"{}\"", m.slug)).collect();
+                    let ext_j = s
+                        .ext_addr
+                        .map(|e| format!("\"0x{e:02X}\""))
+                        .unwrap_or_else(|| "null".to_string());
+                    format!(
+                        "{{\"category\":\"{}\",\"ecu\":\"{}\",\"tx_id\":\"0x{:03X}\",\"ext_addr\":{},\"key\":\"{}\",\"label\":\"{}\",\"write_lid\":\"0x{:02X}\",\"current\":{},\"modes\":[{}]}}",
+                        s.category,
+                        s.ecu_name,
+                        s.tx_id,
+                        ext_j,
+                        s.key,
+                        s.label,
+                        s.write_lid,
+                        cur,
+                        modes_j.join(",")
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"vehicle\":\"{}\",\"live\":{},\"settings\":[{}]}}",
+                vehicle.slug(),
+                is_live,
+                rows.join(",")
+            );
+        } else {
+            println!(
+                "=== CANopy Comfort Customizations: {} ({}) ===",
+                vehicle.title(),
+                if is_live { "LIVE" } else { "EMULATOR" }
+            );
+            println!(
+                "  {:<8} {:<10} {:<24} {:<14} {:<11} OPTIONS",
+                "CAT", "ECU", "KEY", "CURRENT", "ADDR/LID"
+            );
+            for s in specs {
+                let cur = decode_toyota_from_cache(s, &a8_cache, &expanded_cache)
+                    .unwrap_or_else(|| "(unreadable)".to_string());
+                let opts: Vec<&str> = s.modes.iter().map(|m| m.slug).collect();
+                let addr_s = match s.ext_addr {
+                    Some(e) => format!("{:03X}:{e:02X}/{:02X}", s.tx_id, s.write_lid),
+                    None => format!("{:03X}/{:02X}", s.tx_id, s.write_lid),
+                };
+                println!(
+                    "  {:<8} {:<10} {:<24} {:<14} {:<11} {}",
+                    s.category,
+                    s.ecu_name,
+                    s.key,
+                    cur,
+                    addr_s,
+                    opts.join("|")
+                );
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut plan: Vec<(&'static ComfortSettingSpec, &'static CustomizeMode)> = Vec::new();
+    if let Some(ref rpath) = restore_path {
+        let entries = match read_generic_backup_entries(rpath) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        for spec in comfort_settings_for(vehicle) {
+            let Some(rd) = spec.read else { continue };
+            let want_id = match spec.ext_addr {
+                Some(e) => format!("{e:02X}:{:02X}", rd.read_lid),
+                None => format!("{:02X}", rd.read_lid),
+            };
+            let Some(entry) = entries.iter().find(|e| {
+                e.tx_id == CanId::Standard(spec.tx_id) && e.id_hex.eq_ignore_ascii_case(&want_id)
+            }) else {
+                continue;
+            };
+            let Ok(orig_exp) = hex_to_bytes(&entry.raw_hex) else {
+                continue;
+            };
+            let Some(orig_mode) = spec.decode_mode(&orig_exp) else {
+                continue;
+            };
+            let cur_slug = decode_toyota_from_cache(spec, &a8_cache, &expanded_cache);
+            if cur_slug.as_deref() != Some(orig_mode.slug) {
+                plan.push((spec, orig_mode));
+            }
+        }
+        if plan.is_empty() {
+            println!(
+                "All readable {} settings already match backup {}. Nothing to restore.",
+                vehicle.title(),
+                rpath.display()
+            );
+            return ExitCode::SUCCESS;
+        }
+    } else {
+        for kv in sets {
+            let Some((k, v)) = kv.split_once('=') else {
+                eprintln!(
+                    "Invalid --set '{kv}': expected key=mode (e.g. passenger-seatbelt-beep=off)"
+                );
+                return ExitCode::FAILURE;
+            };
+            let Some(spec) = lookup_comfort_setting(vehicle, k.trim()) else {
+                eprintln!(
+                    "Unknown setting key '{}'. Run `canopy customize {}` to list all keys.",
+                    k.trim(),
+                    vehicle.slug()
+                );
+                return ExitCode::FAILURE;
+            };
+            let Some(mode) = spec.find_mode(v.trim()) else {
+                let valid: Vec<&str> = spec.modes.iter().map(|m| m.slug).collect();
+                eprintln!(
+                    "Invalid value '{}' for '{}'. Allowed: {}",
+                    v.trim(),
+                    spec.key,
+                    valid.join(", ")
+                );
+                return ExitCode::FAILURE;
+            };
+            plan.push((spec, mode));
+        }
+    }
+
+    if dry_run {
+        println!(
+            "=== DRY-RUN PLAN for {} (NO WRITES SENT) ===",
+            vehicle.title()
+        );
+        for &(spec, mode) in &plan {
+            let cur = decode_toyota_from_cache(spec, &a8_cache, &expanded_cache)
+                .unwrap_or_else(|| "(unreadable)".to_string());
+            let addr_s = match spec.ext_addr {
+                Some(e) => format!("0x{:03X}:{e:02X}", spec.tx_id),
+                None => format!("0x{:03X}", spec.tx_id),
+            };
+            println!(
+                "  {:<10} {:<24} : {:<12} -> {:<12} [{} 3B {:02X} RMW]",
+                spec.ecu_name, spec.key, cur, mode.slug, addr_s, spec.write_lid
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let bpath = backup_path.unwrap_or_else(|| {
+        PathBuf::from(format!(
+            "canopy-backup-{}-{}.json",
+            vehicle.slug(),
+            unix_timestamp()
+        ))
+    });
+    match execute_toyota_a8_writes(bus, vehicle, &plan, &bpath) {
         Ok((safety, outcomes)) => print_outcomes(
             vehicle.title(),
             vehicle.slug(),
@@ -2518,6 +3102,7 @@ mod tests {
             CustomizeTarget::LeafZe1,
             CanId::Standard(0x745),
             Some(CanId::Standard(0x765)),
+            None,
             0xC0,
             &[w],
             &tmp,
@@ -2536,5 +3121,66 @@ mod tests {
         // Verify disallowed protocol fails parse cleanly
         assert!(RawWriteSpec::parse("flash:01=00").is_err());
         assert!(RawWriteSpec::parse("27:01=00").is_err());
+    }
+
+    #[test]
+    fn prius_plus_a8_customize_write_verify_and_restore_roundtrip() {
+        let mut bus = brand_emu_bus(Brand::Toyota);
+        let tmp = std::env::temp_dir().join(format!(
+            "canopy-prius-plus-a8-{}.json",
+            std::process::id()
+        ));
+        let keys = [
+            ("passenger-seatbelt-beep", "off"), // 7C0 3B A7 20
+            ("interior-light-timer", "15s"),    // 750:40 3B 12 38 60 00 00
+            ("auto-relock-timer", "60s"),       // 750:40 3B 14 8A 01 00 00
+            ("smart-relock-delay", "1.5s"),     // 750:B5 3B 11 14 00 00 00 00 00
+            ("ac-auto-recirc", "off"),          // 7C4 3B 81 80 00 04 08
+        ];
+        let plan: Vec<_> = keys
+            .iter()
+            .map(|&(k, v)| {
+                let s = lookup_comfort_setting(GarageVehicle::PriusPlus, k).unwrap();
+                let m = s.find_mode(v).unwrap();
+                (s, m)
+            })
+            .collect();
+        let (_, outcomes) =
+            execute_toyota_a8_writes(&mut bus, GarageVehicle::PriusPlus, &plan, &tmp).unwrap();
+        assert_eq!(outcomes.len(), keys.len());
+        assert!(outcomes.iter().all(|o| o.ok), "{outcomes:?}");
+        assert_eq!(outcomes[0].write_pdu, vec![0x3B, 0xA7, 0x20]);
+        assert_eq!(outcomes[0].after_slug.as_deref(), Some("off"));
+        assert_eq!(
+            outcomes[1].write_pdu,
+            vec![0x3B, 0x12, 0x38, 0x60, 0x00, 0x00]
+        );
+        assert_eq!(outcomes[1].after_slug.as_deref(), Some("15s"));
+        assert_eq!(
+            outcomes[2].write_pdu,
+            vec![0x3B, 0x14, 0x8A, 0x01, 0x00, 0x00]
+        );
+        assert_eq!(outcomes[2].after_slug.as_deref(), Some("60s"));
+        assert_eq!(
+            outcomes[3].write_pdu,
+            vec![0x3B, 0x11, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(outcomes[3].after_slug.as_deref(), Some("1.5s"));
+        assert_eq!(
+            outcomes[4].write_pdu,
+            vec![0x3B, 0x81, 0x80, 0x00, 0x04, 0x08]
+        );
+        assert_eq!(outcomes[4].after_slug.as_deref(), Some("off"));
+
+        // Verify v2 backup captured all 5 touched blocks and raw extended write rejects short A8 length
+        let entries = read_generic_backup_entries(&tmp).unwrap();
+        assert_eq!(entries.len(), 5);
+        let short_bad = bus
+            .exchange_extended(0x750, 0x758, 0x40, &[0x3B, 0x12, 0x38, 0x60])
+            .unwrap()
+            .unwrap();
+        assert_eq!(short_bad, vec![0x7F, 0x3B, 0x12]);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

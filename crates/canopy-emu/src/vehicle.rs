@@ -154,6 +154,60 @@ impl VehicleEmulator {
         false
     }
 
+    /// Route an ISO 15765-2 Extended Addressing PDU (e.g. Toyota `0x750` + `ext_addr = 0x40` / `0xB5`).
+    pub fn exchange_extended_pdu(
+        &mut self,
+        request_id: CanId,
+        ext_addr: u8,
+        payload: &[u8],
+    ) -> Option<RoutedResponse> {
+        let allow_mutations = self.mode == EmulatorMode::OracleFullActions;
+        let idx = self
+            .ecus
+            .iter()
+            .position(|e| e.cfg.request_id == request_id && e.ext_addr == Some(ext_addr))?;
+        let reply = self.ecus[idx].handle_payload(payload, allow_mutations);
+        self.seq += 1;
+        let seq = self.seq;
+        let ecu_name = self.ecus[idx].cfg.short_name.clone();
+        let response_id = self.ecus[idx].cfg.response_id;
+        let disc_kind = reply.discrepancy.as_ref().map(|(k, _)| *k);
+        if let Some((kind, detail)) = reply.discrepancy {
+            self.discrepancies.push(DiscrepancyRecord {
+                seq,
+                kind,
+                request_id,
+                ecu_name: Some(ecu_name.clone()),
+                service_id: payload.first().copied(),
+                detail,
+                request_bytes: payload.to_vec(),
+                response_bytes: reply.response_bytes.clone(),
+            });
+        }
+        self.traces.push(TraceEntry {
+            seq,
+            request_id,
+            response_id: if reply.suppress_response {
+                None
+            } else {
+                Some(response_id)
+            },
+            ecu_name: Some(ecu_name.clone()),
+            request_bytes: payload.to_vec(),
+            response_bytes: reply.response_bytes.clone(),
+            discrepancy: disc_kind,
+        });
+        if reply.suppress_response {
+            None
+        } else {
+            Some(RoutedResponse {
+                ecu_name,
+                response_id,
+                payload: reply.response_bytes,
+            })
+        }
+    }
+
     /// Directly send a reassembled application payload (OBD-II or UDS) to a functional
     /// or physical CAN ID, returning all ECU responses.
     pub fn exchange_pdu(&mut self, request_id: CanId, payload: &[u8]) -> Vec<RoutedResponse> {
@@ -163,6 +217,9 @@ impl VehicleEmulator {
 
         let mut matched_indices = Vec::new();
         for (idx, ecu) in self.ecus.iter().enumerate() {
+            if ecu.ext_addr.is_some() {
+                continue;
+            }
             if ecu.cfg.request_id == request_id
                 || (is_functional && ecu.cfg.responds_to_obd_functional)
             {
