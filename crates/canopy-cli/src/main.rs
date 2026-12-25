@@ -1416,6 +1416,24 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                         "LR4 Dual-Bus Topology: {} ECUs (HS-CAN 500k + MS-CAN 125k)",
                         ecu_count
                     ));
+                    // Strictly read-only petrol V8/V6 per-cylinder misfire block (ECM 0x7E0 22 05 3B)
+                    if bus
+                        .set_isotp_pair(CanId::Standard(0x7E0), Some(CanId::Standard(0x7E8)))
+                        .is_ok()
+                        && let Ok(reps) = bus.exchange(CanId::Standard(0x7E0), &[0x22, 0x05, 0x3B])
+                        && let Some((_, p)) = reps
+                            .into_iter()
+                            .find(|(_, p)| p.len() >= 26 && p[0] == 0x62 && p[1] == 0x05 && p[2] == 0x3B)
+                    {
+                        let b = &p[3..];
+                        let cat_cyls = &b[0..8];
+                        let em_cyls = &b[8..16];
+                        let tot_cat = u16::from_be_bytes([b[20], b[21]]);
+                        let tot_em = b[22];
+                        extras.push(format!(
+                            "ECM Misfires (0x053B): trip_cat={tot_cat} trip_em={tot_em} cat_cyl1..8={cat_cyls:?} em_cyl1..8={em_cyls:?}"
+                        ));
+                    }
                     // Strictly read-only OEM UDS CCF read:
                     // 1) BCM (0x726) 22 E3 0E -> 448B (196B Main + 252B EUCD)
                     // 2) GWM (0x716) 22 E3 0E -> 448B (MY14+)

@@ -209,7 +209,7 @@ fn build_jlr_lr4() -> VehicleEmulator {
     ccf[2] = 0x17; // MY2012
     ccf[3..20].copy_from_slice(vin.as_bytes());
     ccf[20] = 0x02; // Automatic Transmission
-    ccf[26] = 0x10 | 0x02; // Diesel V6 + Turbocharged
+    ccf[26] = 0x08 | 0x01; // Petrol V8 + Naturally Aspirated (5.0L AJ133)
     ccf[33] = 0x10; // Rear Locking E-Diff fitted
     ccf[34] = 0x04 | 0x08; // 4-Corner Air Suspension + Terrain Response
     ccf[36] = 0x01; // TPMS fitted
@@ -247,12 +247,25 @@ fn build_jlr_lr4() -> VehicleEmulator {
     ecm.mode01_pids.insert(0x23, 350u16.to_be_bytes().to_vec()); // Fuel rail gauge pressure: 3500 kPa (raw * 10)
     ecm.mode01_pids.insert(0x2F, vec![178]); // Fuel tank level: ~69.8% (178 * 100 / 255)
     ecm.uds_dids.insert(0xD100, vec![0x02, 0x80]);
-    // Authentic L319 OEM ECM live telemetry DIDs
+    // Authentic L319 OEM ECM live telemetry DIDs (petrol AJ133/AJ126 + diesel SDV6)
     ecm.uds_dids.insert(0xF423, 350u16.to_be_bytes().to_vec()); // Fuel rail pressure: 3,500 kPa (raw * 10, matches Mode 01 PID 0x23)
+    ecm.uds_dids.insert(0x03DC, 350u16.to_be_bytes().to_vec()); // Desired fuel rail pressure: 3,500 kPa
     ecm.uds_dids.insert(0xF405, vec![130]); // Coolant temp: 90 C (130 - 40)
+    ecm.uds_dids.insert(0xF406, vec![129]); // STFT B1: +0.78%
+    ecm.uds_dids.insert(0xF407, vec![130]); // LTFT B1: +1.56%
+    ecm.uds_dids.insert(0xF408, vec![128]); // STFT B2: 0.00%
+    ecm.uds_dids.insert(0xF409, vec![131]); // LTFT B2: +2.34%
+    ecm.uds_dids.insert(0xF43C, 4650u16.to_be_bytes().to_vec()); // Cat temp B1S1: 425.0 C
+    ecm.uds_dids.insert(0xF43D, 4520u16.to_be_bytes().to_vec()); // Cat temp B1S2: 412.0 C
+    ecm.uds_dids.insert(0x040E, 1200u32.to_be_bytes().to_vec()); // Cam adapt intake B1: 1.20 deg
+    ecm.uds_dids.insert(0x040F, 950u32.to_be_bytes().to_vec()); // Cam adapt exhaust B1: 0.95 deg
+    ecm.uds_dids.insert(0x0410, 1350u32.to_be_bytes().to_vec()); // Cam adapt intake B2: 1.35 deg
+    ecm.uds_dids.insert(0x0411, 1050u32.to_be_bytes().to_vec()); // Cam adapt exhaust B2: 1.05 deg
+    ecm.uds_dids.insert(0x053B, vec![0u8; 39]); // Per-cylinder misfire block: 0 misfires across all cylinders
+    ecm.uds_dids.insert(0xDD01, vec![0x01, 0xF7, 0xB9]); // ECM odometer: 128,953 km (u24 BE)
     ecm.uds_dids.insert(0x033E, 13200u16.to_be_bytes().to_vec()); // Boost abs pressure: ~100.7 kPa (raw * 125 / 16384)
     ecm.uds_dids.insert(0x03E6, vec![68]); // Measured electronic oil level: 68 mm (OK)
-    ecm.uds_dids.insert(0x03F2, vec![78]); // Engine oil volume (~7.8 L)
+    ecm.uds_dids.insert(0x03F2, vec![78]); // Engine oil volume: 7.8 L (raw / 10)
     ecm.uds_dids.insert(0x03F3, vec![130]); // Sump oil temp: 90 C (130 - 40)
     ecm.uds_dids.insert(0x1310, 13000u16.to_be_bytes().to_vec()); // Estimated oil temp: 90.0 C (13000 / 100 - 40)
     ecm.uds_dids.insert(0x1313, vec![130]); // Engine oil temp MY12+: 90 C (130 - 40)
