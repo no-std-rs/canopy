@@ -206,10 +206,10 @@ fn build_jlr_lr4() -> VehicleEmulator {
 
     // Build authentic 448-byte L319 Discovery 4 CCF (196B Main + 252B EUCD)
     let mut ccf = vec![0u8; 448];
-    ccf[2] = 0x17; // MY2012
+    ccf[2] = 0x19; // MY2012 (half-year encoding: 0x15=2010, 0x17=2011, 0x19=2012)
     ccf[3..20].copy_from_slice(vin.as_bytes());
     ccf[20] = 0x02; // Automatic Transmission
-    ccf[26] = 0x08 | 0x01; // Petrol V8 + Naturally Aspirated (5.0L AJ133)
+    ccf[26] = 0x60 | 0x01; // AJ133 5.0L V8 Petrol + Naturally Aspirated
     ccf[33] = 0x10; // Rear Locking E-Diff fitted
     ccf[34] = 0x04 | 0x08; // 4-Corner Air Suspension + Terrain Response
     ccf[36] = 0x01; // TPMS fitted
@@ -306,9 +306,21 @@ fn build_jlr_lr4() -> VehicleEmulator {
     tcm.uds_dids.insert(0x1E66, vec![0]); // Engine oil over-temp counter: 0
     tcm.uds_dids.insert(0x1E71, vec![0]); // Engine coolant over-temp counter: 0
     tcm.uds_dids.insert(0x1E6A, vec![0]); // TCM internal over-temp counter: 0
-    // Clutch A..E filling pressures (5 x u16 BE) & filling times (5 x u16 BE)
-    tcm.uds_dids.insert(0x1E85, vec![0x00, 0x1E, 0x00, 0x14, 0x00, 0x0A, 0x00, 0x18, 0x00, 0x24]);
-    tcm.uds_dids.insert(0x1E7E, vec![0x00, 0x0C, 0x00, 0x0A, 0x00, 0x08, 0x00, 0x0B, 0x00, 0x10]);
+    // Clutch A..E signed i16 BE filling pressures (mbar: +30, -45, +10, +24, +36) & fill times (0.1ms: +12, -5, +8, +11, +16)
+    tcm.uds_dids.insert(
+        0x1E85,
+        [30i16, -45, 10, 24, 36]
+            .into_iter()
+            .flat_map(i16::to_be_bytes)
+            .collect(),
+    );
+    tcm.uds_dids.insert(
+        0x1E7E,
+        [120i16, -50, 80, 110, 160]
+            .into_iter()
+            .flat_map(i16::to_be_bytes)
+            .collect(),
+    );
 
     // Air Suspension / RLM: MY10+ Discovery 4 L319 uses 0x7D3 -> 0x7DB (OEM SDD verified)
     let mut rlm = std_ecu(
@@ -476,7 +488,7 @@ fn build_jlr_lr4() -> VehicleEmulator {
         vin,
         vec![],
     );
-    vim.uds_dids.insert(0xFD02, 7420u16.to_be_bytes().to_vec()); // Lifetime unlock cycles: 7,420
+    vim.uds_dids.insert(0xFD02, vec![0x00, 0x8C]); // 2-byte response; byte 1 = 140 unlock cycles
 
     let mut gwm = std_ecu(
         "GWM",
@@ -489,6 +501,14 @@ fn build_jlr_lr4() -> VehicleEmulator {
         vec![],
     );
     gwm.uds_dids.insert(0xE30E, ccf);
+    // MY14+ BMS DIDs hosted on GWM 0x716
+    gwm.uds_dids.insert(0x4028, vec![84]);
+    gwm.uds_dids.insert(0x4029, vec![61]);
+    gwm.uds_dids.insert(0x402A, vec![132]);
+    gwm.uds_dids.insert(0x4027, 410u16.to_be_bytes().to_vec());
+    gwm.uds_dids.insert(0x4020, vec![1]);
+    gwm.uds_dids.insert(0x4025, 2070u16.to_be_bytes().to_vec());
+    gwm.uds_dids.insert(0x401C, 125u16.to_be_bytes().to_vec());
 
     let mut ipc = std_ecu(
         "IPC",
@@ -500,8 +520,8 @@ fn build_jlr_lr4() -> VehicleEmulator {
         vin,
         vec![],
     );
-    // Bench-confirmed JLR T5/X250 IPC Odometer DID 0x61BB: 24-bit BE * 0.1 km (128,953.0 km)
-    ipc.uds_dids.insert(0x61BB, vec![0x13, 0xAD, 0x3A]);
+    // OEM Odo_Diag.bin / ADR-0024: IPC Odometer DID 0x61BB is 24-bit BE * 1 km (128,953 km)
+    ipc.uds_dids.insert(0x61BB, vec![0x01, 0xF7, 0xB9]);
     ipc.uds_dids.insert(0xD111, vec![126]); // IPC supply voltage: 12.6 V (126 / 10)
 
     let ecus = vec![

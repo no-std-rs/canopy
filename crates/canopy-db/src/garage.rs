@@ -969,9 +969,9 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         tx_id: 0x726,
         rx_id: 0x72E,
         request: SignalRequest::UdsDid(0x401C),
-        key: "bms_sleep_discharge_ah",
+        key: "bms_sleep_discharge_pct",
         label: "Cumulative Sleep Discharge",
-        unit: "Ah",
+        unit: "%",
         formula: f_u16(0, 1, 50, 0),
     },
     GarageSignalSpec {
@@ -1007,7 +1007,7 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         unit: "km",
         formula: f_u24(0, 1, 1, 0),
     },
-    // VIM Immobilizer (0x722 -> 0x72A, HS-CAN) — lifetime unlock cycle counter
+    // VIM Immobilizer (0x722 -> 0x72A, HS-CAN, MY12+) — byte 1 of 2-byte response
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "VIM",
@@ -1017,7 +1017,7 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         key: "vim_unlock_cycles",
         label: "Immobilizer Unlock Cycles",
         unit: "count",
-        formula: f_u16(0, 1, 1, 0),
+        formula: f_u8(1, 1, 1, 0),
     },
     // ATCM All-Terrain (0x792 -> 0x79A, HS-CAN) — off-road mode distance history (km)
     GarageSignalSpec {
@@ -1075,7 +1075,7 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         unit: "km",
         formula: f_u24(0, 1, 1, 0),
     },
-    // IPC (0x720 -> 0x728, HS-CAN)
+    // IPC (0x720 -> 0x728, HS-CAN) — OEM Odo_Diag.bin & ADR-0024: 1 km/LSB (24-bit BE)
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
         ecu_name: "IPC",
@@ -1085,7 +1085,7 @@ pub const GARAGE_SIGNALS: &[GarageSignalSpec] = &[
         key: "odometer_km",
         label: "IPC Odometer",
         unit: "km",
-        formula: f_u24(0, 1, 10, 0),
+        formula: f_u24(0, 1, 1, 0),
     },
     GarageSignalSpec {
         vehicle: GarageVehicle::Lr4,
@@ -2415,7 +2415,7 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
     JlrCcfFieldSpec {
         block: JlrCcfBlock::Main,
         key: "model_year",
-        label: "Model Year",
+        label: "Model Year (Main B2, MY05-13)",
         byte_offset: 2,
         byte_len: 1,
         mask: 0xFF,
@@ -2427,12 +2427,30 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
             JlrCcfEnumVal { raw: 0x11, label: "2008" },
             JlrCcfEnumVal { raw: 0x13, label: "2009" },
             JlrCcfEnumVal { raw: 0x15, label: "2010" },
-            JlrCcfEnumVal { raw: 0x16, label: "2011" },
-            JlrCcfEnumVal { raw: 0x17, label: "2012" },
-            JlrCcfEnumVal { raw: 0x18, label: "2013" },
-            JlrCcfEnumVal { raw: 0x19, label: "2014" },
-            JlrCcfEnumVal { raw: 0x1A, label: "2015" },
-            JlrCcfEnumVal { raw: 0x1B, label: "2016" },
+            JlrCcfEnumVal { raw: 0x16, label: "2010.5" },
+            JlrCcfEnumVal { raw: 0x17, label: "2011" },
+            JlrCcfEnumVal { raw: 0x18, label: "2011.5" },
+            JlrCcfEnumVal { raw: 0x19, label: "2012" },
+            JlrCcfEnumVal { raw: 0x1A, label: "2012.5" },
+            JlrCcfEnumVal { raw: 0x1B, label: "2013" },
+        ],
+    },
+    JlrCcfFieldSpec {
+        block: JlrCcfBlock::Main,
+        key: "vin_model_year",
+        label: "Model Year (VIN B12, MY10-16)",
+        byte_offset: 12,
+        byte_len: 1,
+        mask: 0xFF,
+        is_ascii: false,
+        values: &[
+            JlrCcfEnumVal { raw: b'A', label: "2010" },
+            JlrCcfEnumVal { raw: b'B', label: "2011" },
+            JlrCcfEnumVal { raw: b'C', label: "2012" },
+            JlrCcfEnumVal { raw: b'D', label: "2013" },
+            JlrCcfEnumVal { raw: b'E', label: "2014" },
+            JlrCcfEnumVal { raw: b'F', label: "2015" },
+            JlrCcfEnumVal { raw: b'G', label: "2016" },
         ],
     },
     JlrCcfFieldSpec {
@@ -2471,10 +2489,15 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xF8,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x08, label: "Petrol V8" },
-            JlrCcfEnumVal { raw: 0x10, label: "Diesel V6" },
-            JlrCcfEnumVal { raw: 0x18, label: "Petrol V6" },
-            JlrCcfEnumVal { raw: 0x28, label: "Diesel V8" },
+            JlrCcfEnumVal { raw: 0x08, label: "Petrol V8 (AJ-V8)" },
+            JlrCcfEnumVal { raw: 0x10, label: "Diesel V6 (TDV6 / SDV6)" },
+            JlrCcfEnumVal { raw: 0x18, label: "4.0L V6 Cologne NA" },
+            JlrCcfEnumVal { raw: 0x20, label: "V12" },
+            JlrCcfEnumVal { raw: 0x28, label: "Diesel V8 (TDV8)" },
+            JlrCcfEnumVal { raw: 0x40, label: "AJ33 4.2L V8 Petrol" },
+            JlrCcfEnumVal { raw: 0x50, label: "Cleveland 3.0L V6" },
+            JlrCcfEnumVal { raw: 0x60, label: "AJ133 5.0L V8 Petrol" },
+            JlrCcfEnumVal { raw: 0x80, label: "AJ126 3.0L V6 Petrol" },
         ],
     },
     JlrCcfFieldSpec {
@@ -2598,6 +2621,7 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
             JlrCcfEnumVal { raw: 0x02, label: "Halogen Manual Level" },
             JlrCcfEnumVal { raw: 0x03, label: "Bi-Xenon Auto Level" },
             JlrCcfEnumVal { raw: 0x04, label: "Bi-Xenon AFS Bending" },
+            JlrCcfEnumVal { raw: 0x05, label: "AFS Static Bending + Auto Level" },
         ],
     },
     JlrCcfFieldSpec {
@@ -2696,6 +2720,7 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
             JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
             JlrCcfEnumVal { raw: 0x02, label: "Surround Cameras (IPMB)" },
             JlrCcfEnumVal { raw: 0x04, label: "Rear Camera Only" },
+            JlrCcfEnumVal { raw: 0x06, label: "Rear Camera Only (MY14+)" },
         ],
     },
     JlrCcfFieldSpec {
@@ -2711,6 +2736,11 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
             JlrCcfEnumVal { raw: 0x02, label: "Base (6 Speakers)" },
             JlrCcfEnumVal { raw: 0x03, label: "High (8 Speakers)" },
             JlrCcfEnumVal { raw: 0x04, label: "Premium Harman/Kardon (12+ Speakers)" },
+            JlrCcfEnumVal { raw: 0x05, label: "Base (4 Speakers)" },
+            JlrCcfEnumVal { raw: 0x08, label: "Base Audio (MY12+)" },
+            JlrCcfEnumVal { raw: 0x09, label: "High Audio (MY12+)" },
+            JlrCcfEnumVal { raw: 0x10, label: "Premium Audio (MY12+)" },
+            JlrCcfEnumVal { raw: 0x11, label: "Midline Audio (MY12+)" },
         ],
     },
     JlrCcfFieldSpec {
@@ -2727,6 +2757,11 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
             JlrCcfEnumVal { raw: 0x03, label: "Japan" },
             JlrCcfEnumVal { raw: 0x04, label: "USA / Canada" },
             JlrCcfEnumVal { raw: 0x05, label: "Australia" },
+            JlrCcfEnumVal { raw: 0x11, label: "Middle East" },
+            JlrCcfEnumVal { raw: 0x12, label: "China" },
+            JlrCcfEnumVal { raw: 0x13, label: "South Africa" },
+            JlrCcfEnumVal { raw: 0x14, label: "Russia" },
+            JlrCcfEnumVal { raw: 0x15, label: "South America" },
         ],
     },
     JlrCcfFieldSpec {
@@ -2743,6 +2778,7 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
             JlrCcfEnumVal { raw: 0x03, label: "Handsfree + SMS" },
             JlrCcfEnumVal { raw: 0x04, label: "Handsfree + Audio Streaming" },
             JlrCcfEnumVal { raw: 0x05, label: "Handsfree + Voice + USB" },
+            JlrCcfEnumVal { raw: 0x07, label: "Bluetooth Autostreaming" },
         ],
     },
     JlrCcfFieldSpec {
@@ -2836,10 +2872,10 @@ mod tests {
     #[test]
     fn l319_ccf_decoder_decodes_combined_448b_e30e_blob() {
         let mut blob = [0u8; 448];
-        blob[2] = 0x17; // MY2012
-        blob[3..20].copy_from_slice(b"SALAK2D42CA000001");
+        blob[2] = 0x19; // MY2012 (half-year OEM encoding)
+        blob[3..20].copy_from_slice(b"SALAK2D42CA000001"); // B12 = 'C' (2012)
         blob[20] = 0x02; // Automatic
-        blob[26] = 0x10 | 0x02; // Diesel V6 + Turbocharged
+        blob[26] = 0x60 | 0x01; // AJ133 5.0L V8 Petrol + Naturally Aspirated
         blob[33] = 0x10; // Rear Locking E-Diff fitted
         blob[34] = 0x04 | 0x08; // 4-Corner Air Suspension + Terrain Response
         blob[176] = 0x40; // 8-Speed ZF 8HP70
@@ -2852,10 +2888,24 @@ mod tests {
         };
         assert_eq!(find("vin"), JlrCcfDecoded::Ascii("SALAK2D42CA000001"));
         assert_eq!(
+            find("model_year"),
+            JlrCcfDecoded::Enum {
+                raw: 0x19,
+                label: "2012"
+            }
+        );
+        assert_eq!(
+            find("vin_model_year"),
+            JlrCcfDecoded::Enum {
+                raw: b'C',
+                label: "2012"
+            }
+        );
+        assert_eq!(
             find("engine_type"),
             JlrCcfDecoded::Enum {
-                raw: 0x10,
-                label: "Diesel V6"
+                raw: 0x60,
+                label: "AJ133 5.0L V8 Petrol"
             }
         );
         assert_eq!(

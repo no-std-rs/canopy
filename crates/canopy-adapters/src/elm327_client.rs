@@ -21,12 +21,19 @@ pub fn parse_elm327_ath0_response(raw: &str) -> Vec<Vec<u8>> {
     if lines.is_empty() {
         return Vec::new();
     }
-    if lines[0].contains("NO DATA")
-        || lines[0].contains("ERROR")
-        || lines[0].contains("UNABLE")
-        || lines[0] == "?"
-    {
-        return Vec::new();
+    for line in &lines {
+        if line.contains("NO DATA")
+            || line.contains("BUFFER FULL")
+            || line.contains("CAN ERROR")
+            || line.contains("BUS ERROR")
+            || line.contains("DATA ERROR")
+            || line.contains("STOPPED")
+            || line.contains("ERROR")
+            || line.contains("UNABLE")
+            || *line == "?"
+        {
+            return Vec::new();
+        }
     }
 
     // Check for multi-frame ISO-TP format: "<len3>\r0: ...\r1: ..."
@@ -47,14 +54,15 @@ pub fn parse_elm327_ath0_response(raw: &str) -> Vec<Vec<u8>> {
                 }
                 i += 1;
             }
-            assembled.truncate(expected_len);
-            if !assembled.is_empty() {
+            if expected_len > 0 && assembled.len() >= expected_len {
+                assembled.truncate(expected_len);
                 results.push(assembled);
             }
             continue;
         }
         if let Some(bytes) = decode_hex_loose(lines[i])
             && !bytes.is_empty()
+            && !(bytes.len() == 3 && bytes[0] == 0x7F && bytes[2] == 0x78)
         {
             results.push(bytes);
         }
@@ -216,7 +224,7 @@ impl TcpElm327Bus {
     pub fn connect(addr: &str) -> Result<Self, String> {
         let stream = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?;
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(8)))
             .map_err(|e| e.to_string())?;
         Self::init_stream(stream)
     }
@@ -241,7 +249,7 @@ impl SerialElm327Bus {
                     "min",
                     "0",
                     "time",
-                    "25",
+                    "50",
                 ])
                 .status();
         }
@@ -265,7 +273,7 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
             current_rx_filter: None,
         };
         for cmd in [
-            "ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATAL", "ATCAF1", "ATCFC1", "ATST64",
+            "ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATAL", "ATCAF1", "ATCFC1", "ATST96",
         ] {
             me.send_raw(cmd)?;
         }
@@ -280,6 +288,7 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
         self.stream.flush().map_err(|e| e.to_string())?;
         let mut buf = Vec::with_capacity(256);
         let mut chunk = [0u8; 256];
+        let mut saw_prompt = false;
         loop {
             let n = self.stream.read(&mut chunk).map_err(|e| e.to_string())?;
             if n == 0 {
@@ -287,10 +296,15 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
             }
             buf.extend_from_slice(&chunk[..n]);
             if buf.last() == Some(&b'>') {
+                saw_prompt = true;
                 break;
             }
         }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        if !saw_prompt {
+            return Err(format!("ELM327 timeout before '>' prompt on '{cmd}': {text}"));
+        }
+        Ok(text)
     }
 
     fn set_header(&mut self, target: CanId) -> Result<(), String> {
@@ -329,7 +343,8 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
                 };
                 let _ = self.send_raw(&cra)?;
                 let _ = self.send_raw(&fcsh)?;
-                let _ = self.send_raw("ATFCSD300000")?;
+                // STmin = 0x14 (20 ms) paces large 451B JLR CCF multi-frame transfers so BLE ELM327 buffers don't overflow.
+                let _ = self.send_raw("ATFCSD300014")?;
                 let _ = self.send_raw("ATFCSM1")?;
             }
             None => {
@@ -483,6 +498,33 @@ mod tests {
         assert_eq!(mf.len(), 1);
         assert_eq!(mf[0].len(), 20);
         assert_eq!(&mf[0][3..], b"SALAK2D40CA000001");
+
+        // Reject BUFFER FULL mid-transfer on 451B (0x1C3) JLR CCF read
+        let overflow = parse_elm327_ath0_response(
+            "1C3\r0: 62 E3 0E 00 00 19\r1: 53 41 4C 41 4B 32 44\rBUFFER FULL\r\r>",
+        );
+        assert!(overflow.is_empty());
+
+        // Reject truncated multi-frame response where assembled < expected_len
+        let truncated =
+            parse_elm327_ath0_response("1C3\r0: 62 E3 0E 00 00 19\r1: 53 41 4C 41 4B 32 44\r\r>");
+        assert!(truncated.is_empty());
+
+        // Full 451-byte (0x1C3) 65-frame JLR CCF with 0:..F: wrapping 4 times
+        let mut raw_ccf = alloc::string::String::from("1C3\r0: 62 E3 0E 00 00 19\r");
+        for f in 1usize..=64 {
+            let seq = f & 0x0F;
+            raw_ccf.push_str(&alloc::format!("{seq:X}: 11 22 33 44 55 66 77\r"));
+        }
+        raw_ccf.push_str("\r>");
+        let full = parse_elm327_ath0_response(&raw_ccf);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].len(), 451);
+        assert_eq!(&full[0][0..3], &[0x62, 0xE3, 0x0E]);
+
+        // Skip standalone UDS NRC 0x78 (ResponsePending)
+        let pending = parse_elm327_ath0_response("7F 22 78\r62 40 28 54\r\r>");
+        assert_eq!(pending, alloc::vec![alloc::vec![0x62, 0x40, 0x28, 0x54]]);
     }
 
     #[test]

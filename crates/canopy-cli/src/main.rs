@@ -1269,6 +1269,11 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                 std::collections::BTreeMap::new();
             let mut failed_reqs: std::collections::BTreeSet<(u16, u8, u16)> =
                 std::collections::BTreeSet::new();
+            // Track ECUs that answered nothing (0 replies / timeout) so unfitted live ECUs don't waste seconds.
+            let mut ecu_answered: std::collections::BTreeSet<u16> =
+                std::collections::BTreeSet::new();
+            let mut ecu_empty_strikes: std::collections::BTreeMap<u16, u8> =
+                std::collections::BTreeMap::new();
 
             for spec in garage_signals_for(veh) {
                 let (sid, id_key, req_bytes, hdr_len, pos_sid) = match spec.request {
@@ -1287,14 +1292,40 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                 let req_k = (spec.tx_id, sid, id_key);
                 let payload = if let Some(hit) = cache.get(&req_k) {
                     hit.clone()
-                } else if failed_reqs.contains(&req_k) {
+                } else if failed_reqs.contains(&req_k)
+                    || (is_live
+                        && !ecu_answered.contains(&spec.tx_id)
+                        && ecu_empty_strikes.get(&spec.tx_id).copied().unwrap_or(0) >= 2)
+                {
                     continue;
                 } else {
-                    bus.set_isotp_pair(
+                    if let Err(e) = bus.set_isotp_pair(
                         CanId::Standard(spec.tx_id),
                         Some(CanId::Standard(spec.rx_id)),
-                    )?;
-                    let replies = bus.exchange(CanId::Standard(spec.tx_id), &req_bytes)?;
+                    ) {
+                        if is_live {
+                            *ecu_empty_strikes.entry(spec.tx_id).or_insert(0) += 1;
+                            failed_reqs.insert(req_k);
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    let replies = match bus.exchange(CanId::Standard(spec.tx_id), &req_bytes) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            if is_live {
+                                *ecu_empty_strikes.entry(spec.tx_id).or_insert(0) += 1;
+                                failed_reqs.insert(req_k);
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if replies.is_empty() {
+                        *ecu_empty_strikes.entry(spec.tx_id).or_insert(0) += 1;
+                    } else {
+                        ecu_answered.insert(spec.tx_id);
+                    }
                     let Some((_, resp)) = replies
                         .into_iter()
                         .find(|(_, p)| p.len() > hdr_len && p[0] == pos_sid)
@@ -1434,7 +1465,7 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                             "ECM Misfires (0x053B): trip_cat={tot_cat} trip_em={tot_em} cat_cyl1..8={cat_cyls:?} em_cyl1..8={em_cyls:?}"
                         ));
                     }
-                    // Strictly read-only ZF 6HP/8HP clutch A..E adaptation pressures (0x1E85) & fill times (0x1E7E)
+                    // Strictly read-only ZF 6HP/8HP signed i16 clutch A..E adaptation pressures (0x1E85, mbar) & fill times (0x1E7E, 0.1 ms)
                     if bus
                         .set_isotp_pair(CanId::Standard(0x7E1), Some(CanId::Standard(0x7E9)))
                         .is_ok()
@@ -1445,12 +1476,12 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                                 .find(|(_, p)| p.len() >= 13 && p[0] == 0x62 && p[1] == 0x1E && p[2] == 0x85)
                         {
                             let b = &p[3..13];
-                            let v: Vec<u16> = (0..5)
-                                .map(|k| u16::from_be_bytes([b[k * 2], b[k * 2 + 1]]))
+                            let v: Vec<i16> = (0..5)
+                                .map(|k| i16::from_be_bytes([b[k * 2], b[k * 2 + 1]]))
                                 .collect();
                             extras.push(format!(
-                                "TCM ZF Clutch Fill Pressures (0x1E85): A={} B={} C={} D={} E={}",
-                                v[0], v[1], v[2], v[3], v[4]
+                                "TCM ZF Clutch Fill Pressures (0x1E85): A={:+} B={:+} C={:+} D={:+} E={:+} mbar (raw={})",
+                                v[0], v[1], v[2], v[3], v[4], bytes_to_hex(b)
                             ));
                         }
                         if let Ok(reps) = bus.exchange(CanId::Standard(0x7E1), &[0x22, 0x1E, 0x7E])
@@ -1459,13 +1490,47 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                                 .find(|(_, p)| p.len() >= 13 && p[0] == 0x62 && p[1] == 0x1E && p[2] == 0x7E)
                         {
                             let b = &p[3..13];
-                            let v: Vec<u16> = (0..5)
-                                .map(|k| u16::from_be_bytes([b[k * 2], b[k * 2 + 1]]))
+                            let v: Vec<f32> = (0..5)
+                                .map(|k| i16::from_be_bytes([b[k * 2], b[k * 2 + 1]]) as f32 / 10.0)
                                 .collect();
                             extras.push(format!(
-                                "TCM ZF Clutch Fill Times (0x1E7E): A={} B={} C={} D={} E={}",
-                                v[0], v[1], v[2], v[3], v[4]
+                                "TCM ZF Clutch Fill Times (0x1E7E): A={:+.1} B={:+.1} C={:+.1} D={:+.1} E={:+.1} ms (raw={})",
+                                v[0], v[1], v[2], v[3], v[4], bytes_to_hex(b)
                             ));
+                        }
+                    }
+                    // MY14+ L319 fallback: BMS 0x40xx DIDs moved from BCM (0x726) to GWM (0x716)
+                    if !cache.contains_key(&(0x726, 0x22, 0x4028))
+                        && bus
+                            .set_isotp_pair(CanId::Standard(0x716), Some(CanId::Standard(0x71E)))
+                            .is_ok()
+                    {
+                        for (did, key, lbl, unit, scale_fn) in [
+                            (0x4028u16, "gwm_bms_soc_pct", "12V Battery SOC (GWM)", "%", 0u8),
+                            (0x402A, "gwm_bms_voltage_v", "12V Battery Voltage (GWM)", "V", 1),
+                            (0x4029, "gwm_bms_temp_c", "12V Battery Temp (GWM)", "C", 2),
+                            (0x4027, "gwm_bms_days", "12V Battery Days in Service (GWM)", "days", 3),
+                            (0x4020, "gwm_bms_resets", "12V Battery Resets (GWM)", "count", 0),
+                            (0x4025, "gwm_bms_quiescent_ma", "12V Quiescent Current (GWM)", "mA", 4),
+                            (0x401C, "gwm_bms_sleep_pct", "Cumulative Sleep Discharge (GWM)", "%", 5),
+                        ] {
+                            if let Ok(reps) = bus.exchange(CanId::Standard(0x716), &[0x22, (did >> 8) as u8, did as u8])
+                                && let Some((_, p)) = reps.into_iter().find(|(_, p)| p.len() > 3 && p[0] == 0x62)
+                            {
+                                let b = &p[3..];
+                                let val = match scale_fn {
+                                    0 => Some(b[0] as f32),
+                                    1 => Some((b[0] as f32) * 0.05 + 6.0),
+                                    2 => Some((b[0] as f32) - 40.0),
+                                    3 if b.len() >= 2 => Some(u16::from_be_bytes([b[0], b[1]]) as f32),
+                                    4 if b.len() >= 2 => Some((u16::from_be_bytes([b[0], b[1]]) as f32) * 0.5 - 1000.0),
+                                    5 if b.len() >= 2 => Some((u16::from_be_bytes([b[0], b[1]]) as f32) / 50.0),
+                                    _ => None,
+                                };
+                                if let Some(v) = val {
+                                    decoded.push(("GWM".into(), key.into(), lbl.into(), v, unit.into()));
+                                }
+                            }
                         }
                     }
                     // Strictly read-only BCM 5-sensor TPMS IDs (0x2A00..0x2A04) & recent alarm events (0xC00B)
@@ -1554,7 +1619,8 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                     }
                     if let Some((src_lbl, main_b, eucd_b)) = ccf_src {
                         let total_len = main_b.len() + eucd_b.len();
-                        extras.push(format!("L319 CCF Read ({src_lbl}): {total_len} bytes"));
+                        let complete_tag = if total_len >= 448 { "complete" } else { "PARTIAL (<448B!)" };
+                        extras.push(format!("L319 CCF Read ({src_lbl}): {total_len} bytes ({complete_tag})"));
                         for field in L319_CCF_FIELDS {
                             if let Some(dec) = decode_l319_ccf_field(field, &main_b, &eucd_b) {
                                 let val_s = match dec {
