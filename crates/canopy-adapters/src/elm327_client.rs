@@ -3,12 +3,9 @@
 //! Allows `canopy-capture::CanopyScanner` to talk to any real or virtual ELM327/STN adapter
 //! over TCP (or any byte stream on bare-metal UART/BLE/Wi-Fi).
 
-use alloc::vec::Vec;
 #[cfg(feature = "std")]
-use alloc::{
-    format,
-    string::{String, ToString},
-};
+use alloc::{format, string::ToString};
+use alloc::{string::String, vec::Vec};
 #[cfg(feature = "std")]
 use canopy_proto::CanId;
 
@@ -64,6 +61,62 @@ pub fn parse_elm327_ath0_response(raw: &str) -> Vec<Vec<u8>> {
         i += 1;
     }
     results
+}
+
+/// Parse raw `ATH1` + `ATCAF0` ELM327 CAN frames matching an 11-bit `rx_id` and extended-address byte `ext_addr`.
+///
+/// Returns each matching 8-byte CAN frame body AFTER the 3-hex-digit CAN ID prefix
+/// (starting at byte 0 = `ext_addr`, byte 1 = ISO-TP PCI).
+pub fn parse_elm327_ext_frames(raw: &str, rx_id: u16, ext_addr: u8) -> Vec<Vec<u8>> {
+    let prefix = alloc::format!("{rx_id:03X}");
+    let normalized = raw.replace("\r\n", "\r");
+    let mut frames = Vec::new();
+    for line in normalized.split('\r') {
+        let compact: String = line.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact.is_empty()
+            || compact == ">"
+            || compact.contains("NODATA")
+            || compact.contains("ERROR")
+            || compact.contains("UNABLE")
+            || compact == "?"
+        {
+            continue;
+        }
+        let upper = compact.to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix(&prefix)
+            && let Some(bytes) = decode_hex_loose(rest)
+            && bytes.first() == Some(&ext_addr)
+            && bytes.len() >= 2
+        {
+            frames.push(bytes);
+        }
+    }
+    frames
+}
+
+/// Reassemble an ISO 15765-2 Extended Addressing single-frame or multi-frame reply
+/// from raw CAN frames (starting at `[ext_addr, pci, ...]`).
+///
+/// Returns `(payload, expected_total_len)`. When `payload.len() < expected_total_len`,
+/// the caller should send Flow Control `[ext_addr, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]`
+/// and append consecutive frames (`(pci & 0xF0) == 0x20`).
+pub fn decode_ext_isotp_first_or_single(frame: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if frame.len() < 2 {
+        return None;
+    }
+    let pci = frame[1];
+    match pci & 0xF0 {
+        0x00 => {
+            let len = (pci & 0x0F) as usize;
+            let end = (2 + len).min(frame.len());
+            Some((frame[2..end].to_vec(), len))
+        }
+        0x10 if frame.len() >= 3 => {
+            let total = (((pci & 0x0F) as usize) << 8) | (frame[2] as usize);
+            Some((frame[3..].to_vec(), total))
+        }
+        _ => None,
+    }
 }
 
 fn decode_hex_loose(s: &str) -> Option<Vec<u8>> {
@@ -159,7 +212,7 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
             current_rx_filter: None,
         };
         for cmd in [
-            "ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATCAF1", "ATCFC1", "ATST64",
+            "ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATAL", "ATCAF1", "ATCFC1", "ATST64",
         ] {
             me.send_raw(cmd)?;
         }
@@ -254,6 +307,65 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
         Ok(pdus.into_iter().map(|p| (target, p)).collect())
     }
 
+    /// Execute an ISO 15765-2 Extended Addressing PDU (e.g. Toyota Body Gateway `0x750 -> 0x758`,
+    /// `ext_addr = 0x40` Main Body / `0xB5` Smart Key) using manual `ATAL` + `ATCAF0` + `ATCFC0`
+    /// framing so ELM327 v1.5 adapters (where `ATCEA` silently fails) work reliably.
+    pub fn exchange_extended_isotp(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        ext_addr: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        if payload.len() > 6 {
+            return Err(format!(
+                "Extended ISO-TP single-frame TX exceeds 6 bytes ({})",
+                payload.len()
+            ));
+        }
+        self.send_raw("ATH1")?;
+        self.send_raw("ATCAF0")?;
+        self.send_raw("ATCFC0")?;
+        self.send_raw(&format!("ATSH{tx:03X}"))?;
+        self.send_raw(&format!("ATCRA{rx:03X}"))?;
+        self.current_header = None;
+        self.current_rx_filter = None;
+
+        let mut frame = [0u8; 8];
+        frame[0] = ext_addr;
+        frame[1] = payload.len() as u8;
+        frame[2..2 + payload.len()].copy_from_slice(payload);
+        let mut hex = String::with_capacity(16);
+        for b in frame {
+            hex.push_str(&format!("{b:02X}"));
+        }
+        let raw = self.send_raw(&hex)?;
+        let frames = parse_elm327_ext_frames(&raw, rx, ext_addr);
+        let result = if let Some(first) = frames.first()
+            && let Some((mut data, total)) = decode_ext_isotp_first_or_single(first)
+        {
+            if data.len() < total {
+                let fc = format!("{ext_addr:02X}30000000000000");
+                let raw2 = self.send_raw(&fc)?;
+                for cf in parse_elm327_ext_frames(&raw2, rx, ext_addr) {
+                    if cf.len() >= 2 && (cf[1] & 0xF0) == 0x20 {
+                        data.extend_from_slice(&cf[2..]);
+                    }
+                }
+            }
+            data.truncate(total);
+            Some(data)
+        } else {
+            None
+        };
+
+        // Restore standard normal-addressing ISO-TP framing
+        let _ = self.send_raw("ATH0");
+        let _ = self.send_raw("ATCAF1");
+        let _ = self.send_raw("ATCFC1");
+        Ok(result)
+    }
+
     /// Execute one OBD/UDS PDU over ELM327 and return `(target, payload)` pairs.
     pub fn exchange_pdu(
         &mut self,
@@ -286,5 +398,20 @@ mod tests {
         assert_eq!(mf.len(), 1);
         assert_eq!(mf[0].len(), 20);
         assert_eq!(&mf[0][3..], b"SALAK2D40CA000001");
+    }
+
+    #[test]
+    fn parses_toyota_750_extended_isotp_single_and_first_frames() {
+        let sf = parse_elm327_ext_frames("7584006610000E8DA21\r\r>", 0x758, 0x40);
+        assert_eq!(sf.len(), 1);
+        let (body, total) = decode_ext_isotp_first_or_single(&sf[0]).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(body, alloc::vec![0x61, 0x00, 0x00, 0xE8, 0xDA, 0x21]);
+
+        let ff = parse_elm327_ext_frames("75840103AE8030004FF\r\r>", 0x758, 0x40);
+        assert_eq!(ff.len(), 1);
+        let (head, total) = decode_ext_isotp_first_or_single(&ff[0]).unwrap();
+        assert_eq!(total, 0x3A);
+        assert_eq!(head, alloc::vec![0xE8, 0x03, 0x00, 0x04, 0xFF]);
     }
 }

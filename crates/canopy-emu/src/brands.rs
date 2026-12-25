@@ -1628,6 +1628,19 @@ fn build_nissan() -> VehicleEmulator {
         inv_ecu.kwp_locals.insert(0x04, alloc::vec![0u8; 12]);
     }
     if let Some(bcm_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "BCM") {
+        // 0x21 0x01: 96-byte ZE1 BCM comfort customization & body-state bitmap (synthetic factory defaults)
+        let mut b01 = alloc::vec![0u8; 96];
+        b01[0] = 0x80; // pdu[2]: selective unlock On, room lamp unlock-link On, room lamp batt saver On
+        b01[2] = 0x21; // pdu[4]: room lamp fade-on MODE2, fade-off MODE1, logic MODE1
+        b01[4] = 0x1E; // pdu[6]: answer-horn On (bit 7 = 0)
+        b01[5] = 0x48; // pdu[7]: security alarm On
+        b01[6] = 0x93; // pdu[8]: horn chirp Off, multiple answer-back MODE2, retained power MODE1
+        b01[8] = 0x14; // pdu[10]: custom auto-light MODE2, battery saver On, trunk open MODE2
+        b01[13] = 0xBF; // pdu[15]: speed-dependent wiper On
+        b01[16] = 0x7E; // pdu[18]: rear wiper on reverse On
+        b01[34] = 0x82; // pdu[36]: auto unlock MODE2, auto-light logic MODE2
+        b01[41] = 0x81; // pdu[43]: auto lock/unlock Off, auto-lock trigger Shift-out-of-P
+        bcm_ecu.kwp_locals.insert(0x01, b01);
         bcm_ecu.kwp_locals.insert(
             0x10,
             vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -1635,6 +1648,27 @@ fn build_nissan() -> VehicleEmulator {
         bcm_ecu
             .kwp_locals
             .insert(0x1F, vec![0x00, 0x00, 0x00, 0x00]);
+    }
+    if let Some(vsp_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "VSP") {
+        vsp_ecu
+            .kwp_locals
+            .insert(0x01, vec![0xFE, 0xF8, 0xF7, 0x38, 0x00, 0x00, 0x00, 0x00]);
+        vsp_ecu
+            .kwp_locals
+            .insert(0x02, vec![0x00, 0x00, 0x10, 0x00, 0x00]);
+        vsp_ecu
+            .kwp_locals
+            .insert(0x03, vec![0x10, 0x10, 0x10, 0x00, 0x00]);
+        vsp_ecu
+            .kwp_locals
+            .insert(0x04, vec![0x10, 0x00, 0x00, 0x00, 0x00]);
+        vsp_ecu.kwp_locals.insert(
+            0x05,
+            vec![
+                0x48, 0x00, 0x80, 0xE0, 0x1A, 0x87, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00,
+            ],
+        );
     }
     if let Some(tcu_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "TCU") {
         tcu_ecu.kwp_locals.insert(
@@ -1656,6 +1690,10 @@ fn build_nissan() -> VehicleEmulator {
                 0x00,
             ],
         );
+    }
+    if let Some(avm_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "AVM") {
+        // Real 2019 ZE1 AVM (0x7B7->0x7BA) KWP 0x21 0x1A: Moving Object Detection (0x01=On, 0x00=Off)
+        avm_ecu.kwp_locals.insert(0x1A, vec![0x01]);
     }
     if let Some(tcu_nav) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "TCU_NAV") {
         tcu_nav.kwp_locals.insert(0x04, vec![0x01]);

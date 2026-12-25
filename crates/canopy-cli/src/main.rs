@@ -1,3 +1,5 @@
+mod customize;
+
 use std::{path::PathBuf, process::ExitCode};
 
 #[cfg(target_os = "linux")]
@@ -90,6 +92,7 @@ fn main() -> ExitCode {
         "options" => cmd_options(&args[1..]),
         "service" => cmd_service(&args[1..]),
         "garage" => cmd_garage(&args[1..]),
+        "customize" => customize::cmd_customize(&args[1..]),
         "discover" => cmd_discover(&args[1..]),
         "sniff" => cmd_sniff(&args[1..]),
         "db" => cmd_db(&args[1..]),
@@ -119,6 +122,9 @@ fn print_usage() {
     println!("  canopy service <brand> [--json] [--exercise]");
     println!(
         "  canopy garage <lr4|prius-plus|leaf-ze1|all> [--elm-tcp ADDR | --elm-serial /dev/rfcomm0 [--baud 115200]] [--json]"
+    );
+    println!(
+        "  canopy customize <leaf-ze1|lr4|prius-plus|generic|<brand>> [--category CAT] [--ecu ECU] [--set key=mode|on|off ...] [--ecu-tx HEX --set-raw kwp:LID=HEX|uds:DID=HEX|routine:RID[=HEX]] [--backup FILE] [--restore FILE] [--dry-run] [--elm-tcp ADDR | --elm-serial PATH] [--json]"
     );
     println!(
         "  canopy discover [brand|lr4|prius-plus|leaf-ze1] [--elm-tcp ADDR | --elm-serial PATH [--baud 115200]] [--ecu-range 0x600..0x7FF] [--cndb FILE] [--did-range 0x0000..0xFFFF] [--sweep-kwp21] [--backup-out FILE] [--json]"
@@ -1242,6 +1248,7 @@ fn cmd_garage(args: &[String]) -> ExitCode {
         }
     }
 
+    let is_live = elm_tcp.is_some() || elm_serial.is_some();
     let mut reports = Vec::new();
     for &veh in &vehicles {
         let emu = build_brand_vehicle(veh.brand()).with_mode(EmulatorMode::StrictReadOnly);
@@ -1255,6 +1262,8 @@ fn cmd_garage(args: &[String]) -> ExitCode {
             let mut extras = Vec::new();
             let mut cache: std::collections::BTreeMap<(u16, u8, u16), Vec<u8>> =
                 std::collections::BTreeMap::new();
+            let mut failed_reqs: std::collections::BTreeSet<(u16, u8, u16)> =
+                std::collections::BTreeSet::new();
 
             for spec in garage_signals_for(veh) {
                 let (sid, id_key, req_bytes, hdr_len, pos_sid) = match spec.request {
@@ -1270,8 +1279,11 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                     }
                 };
                 canopy_proto::check_read_only_uds(&req_bytes).map_err(|e| format!("{e:?}"))?;
-                let payload = if let Some(hit) = cache.get(&(spec.tx_id, sid, id_key)) {
+                let req_k = (spec.tx_id, sid, id_key);
+                let payload = if let Some(hit) = cache.get(&req_k) {
                     hit.clone()
+                } else if failed_reqs.contains(&req_k) {
+                    continue;
                 } else {
                     bus.set_isotp_pair(
                         CanId::Standard(spec.tx_id),
@@ -1282,16 +1294,23 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                         .into_iter()
                         .find(|(_, p)| p.len() > hdr_len && p[0] == pos_sid)
                     else {
+                        if is_live {
+                            failed_reqs.insert(req_k);
+                            continue;
+                        }
                         return Err(format!(
                             "No valid response from {} [0x{:03X}] for {}",
                             spec.ecu_name, spec.tx_id, spec.key
                         ));
                     };
                     let body = resp[hdr_len..].to_vec();
-                    cache.insert((spec.tx_id, sid, id_key), body.clone());
+                    cache.insert(req_k, body.clone());
                     body
                 };
                 let Some(val) = spec.formula.evaluate_f32(&payload) else {
+                    if is_live {
+                        continue;
+                    }
                     return Err(format!("Formula eval failed for {}", spec.key));
                 };
                 decoded.push((
@@ -1311,36 +1330,36 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                     if let Ok(reps) = bus.exchange(CanId::Standard(0x7E2), &[0x21, 0x81])
                         && let Some((_, p)) = reps
                             .into_iter()
-                            .find(|(_, p)| p.len() >= 30 && p[0] == 0x61)
+                            .find(|(_, p)| p.len() >= 18 && p[0] == 0x61)
                     {
                         let body = &p[2..];
-                        let mut vs = Vec::new();
-                        for b in 0..14 {
+                        // ZVW40 7-seat Li-Ion pack has 8 blocks (21..24B body); NiMH pack has 14 blocks (>=28B)
+                        let n_blocks = if body.len() >= 28 { 14 } else { 8 };
+                        let mut vs = Vec::with_capacity(n_blocks);
+                        for b in 0..n_blocks {
                             let raw = u16::from_be_bytes([body[b * 2], body[b * 2 + 1]]);
                             vs.push((raw as f32) * 79.99 / 65535.0);
                         }
                         let min_v = vs.iter().cloned().fold(f32::INFINITY, f32::min);
                         let max_v = vs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                         let sum_v: f32 = vs.iter().sum();
+                        let chem = if n_blocks == 8 { "Li-Ion" } else { "NiMH" };
                         extras.push(format!(
-                            "HV 14-Block Pack: total={:.2}V min={:.3}V max={:.3}V delta={:.0}mV",
-                            sum_v,
-                            min_v,
-                            max_v,
+                            "HV {n_blocks}-Block ({chem}) Pack: total={sum_v:.2}V min={min_v:.3}V max={max_v:.3}V delta={:.0}mV",
                             (max_v - min_v) * 1000.0
                         ));
                     }
                     if let Ok(reps) = bus.exchange(CanId::Standard(0x7E2), &[0x21, 0x95])
                         && let Some((_, p)) = reps
                             .into_iter()
-                            .find(|(_, p)| p.len() >= 16 && p[0] == 0x61)
+                            .find(|(_, p)| p.len() >= 10 && p[0] == 0x61)
                     {
-                        let res = &p[2..16];
+                        let n_blocks = if p.len() >= 16 { 14 } else { 8 };
+                        let res = &p[2..2 + n_blocks];
                         let min_r = *res.iter().min().unwrap_or(&0);
                         let max_r = *res.iter().max().unwrap_or(&0);
                         extras.push(format!(
-                            "HV 14-Block Internal Resistance: {}..{} mOhm",
-                            min_r, max_r
+                            "HV {n_blocks}-Block Internal Resistance: {min_r}..{max_r} mOhm"
                         ));
                     }
                 }

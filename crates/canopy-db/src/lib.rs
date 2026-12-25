@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod binary;
 pub mod builtin;
+pub mod customize;
 pub mod garage;
 pub mod options;
 pub mod profiles;
@@ -24,6 +25,10 @@ pub use binary::{
 pub use builtin::{
     InfoTypeSpec, MidSpec, PidSpec, classify_dtc_subsystem, decode_mode01_pid_f32,
     lookup_mode01_pid, lookup_mode06_mid, lookup_mode09_infotype, lookup_standard_dtc,
+};
+pub use customize::{
+    COMFORT_SETTINGS, ComfortSettingSpec, CustomizeMode, KwpBitfieldRead, comfort_settings_for,
+    lookup_comfort_setting,
 };
 pub use garage::{
     GARAGE_PASSIVE_SIGNALS, GARAGE_SIGNALS, GarageSignalSpec, GarageVehicle, JlrCcfReassembler,

@@ -1195,6 +1195,22 @@ impl EcuNode {
             );
         }
         let old_val = self.kwp_locals.insert(lid, req[2..].to_vec());
+        // Mirror single-byte KWP2000 comfort work-support writes (e.g. Nissan BCM 0x3B <lid> <val>)
+        // into their corresponding 0x21 <read_lid> configuration bitmap so readback matches real hardware.
+        if req.len() == 3 {
+            let val = req[2];
+            for spec in canopy_db::COMFORT_SETTINGS {
+                if self.cfg.request_id == CanId::Standard(spec.tx_id)
+                    && spec.write_lid == lid
+                    && let Some(rd) = spec.read
+                    && let Some(mode) = spec.modes.iter().find(|m| m.write_val == val)
+                    && let Some(rv) = mode.read_val
+                    && let Some(body) = self.kwp_locals.get_mut(&rd.read_lid)
+                {
+                    rd.apply(body, rv);
+                }
+            }
+        }
         EcuReply {
             response_bytes: vec![0x7B, lid],
             suppress_response: false,
