@@ -381,6 +381,7 @@ fn build_jlr_lr4() -> VehicleEmulator {
     abs.uds_dids.insert(0x2B08, vec![0]);
     abs.uds_dids.insert(0x2B09, vec![0]);
     abs.uds_dids.insert(0x3302, 7800u16.to_be_bytes().to_vec());
+    abs.uds_dids.insert(0xDD01, vec![0x01, 0xF7, 0xB9]); // ABS total distance: 128,953 km
 
     let mut tccm = std_ecu(
         "TCCM",
@@ -420,10 +421,11 @@ fn build_jlr_lr4() -> VehicleEmulator {
         vin,
         vec![],
     );
-    atcm.uds_dids.insert(0x2A36, vec![0x00, 0x00, 0x00]);
-    atcm.uds_dids.insert(0x2A37, vec![0x00, 0x00, 0x00]);
-    atcm.uds_dids.insert(0x2A38, vec![0x00, 0x00, 0x00]);
-    atcm.uds_dids.insert(0x2A39, vec![0x00, 0x00, 0x00]);
+    atcm.uds_dids.insert(0x2A36, vec![0x01, 0xEE, 0x80]); // Normal high range: 126,592 km
+    atcm.uds_dids.insert(0x2A37, vec![0x00, 0x06, 0xA4]); // Grass/Gravel/Snow: 1,700 km
+    atcm.uds_dids.insert(0x2A38, vec![0x00, 0x01, 0xCE]); // Mud & Ruts: 462 km
+    atcm.uds_dids.insert(0x2A39, vec![0x00, 0x00, 0xA5]); // Sand: 165 km
+    atcm.uds_dids.insert(0x2A3A, vec![0x00, 0x00, 0x22]); // Rock Crawl: 34 km
 
     let mut bcm = std_ecu(
         "BCM",
@@ -462,6 +464,19 @@ fn build_jlr_lr4() -> VehicleEmulator {
     bcm.uds_dids.insert(0xC00B, vec![0u8; 56]); // Alarm recent events store (8 x 7B, all clear)
     bcm.uds_dids.insert(0xA494, vec![54]); // External ambient temp: 14 C (54 - 40)
     bcm.uds_dids.insert(0x4127, vec![0]); // Missing TPMS wheel units: 0
+    bcm.uds_dids.insert(0xDD01, vec![0x01, 0xF7, 0xB9]); // BCM total distance: 128,953 km
+
+    let mut vim = std_ecu(
+        "VIM",
+        "Vehicle Immobilizer Module",
+        "security",
+        hs,
+        0x722,
+        0x72A,
+        vin,
+        vec![],
+    );
+    vim.uds_dids.insert(0xFD02, 7420u16.to_be_bytes().to_vec()); // Lifetime unlock cycles: 7,420
 
     let mut gwm = std_ecu(
         "GWM",
@@ -551,16 +566,7 @@ fn build_jlr_lr4() -> VehicleEmulator {
         rdcm,
         rdcm_legacy,
         tccm,
-        std_ecu(
-            "VIM",
-            "Vehicle Immobilizer Module",
-            "security",
-            hs,
-            0x722,
-            0x72A,
-            vin,
-            vec![],
-        ),
+        vim,
         gwm,
         bcm,
         // MS-CAN 125 kbps body & infotainment modules
