@@ -5,27 +5,27 @@ resolver = "2"
 [workspace.dependencies.canopy-adapters]
 default-features = false
 path = "crates/canopy-adapters"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.canopy-capture]
 default-features = false
 path = "crates/canopy-capture"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.canopy-db]
 default-features = false
 path = "crates/canopy-db"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.canopy-emu]
 default-features = false
 path = "crates/canopy-emu"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.canopy-proto]
 default-features = false
 path = "crates/canopy-proto"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.package]
 description = "Zero-allocation #![no_std] Rust automotive observability, OBD-II/UDS protocol engine, multi-brand ECU emulator, and vehicle knowledge database."

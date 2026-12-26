@@ -11,7 +11,7 @@ description = "Zero-allocation, zero-copy #![no_std] vehicle/ECU/PID/DTC binary 
 keywords = ["obd2", "uds", "automotive", "can", "no-std"]
 name = "canopy-db"
 readme = "../../README.md"
-version = "0.1.0"
+version = "0.2.0"
 
 [package.edition]
 workspace = true

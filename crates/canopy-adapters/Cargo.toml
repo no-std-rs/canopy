@@ -18,7 +18,7 @@ description = "Virtual ELM327/STN, VCI, and TCP/PTY adapter bridges + JSONL disc
 keywords = ["elm327", "obd2", "uds", "doip", "no-std"]
 name = "canopy-adapters"
 readme = "../../README.md"
-version = "0.1.0"
+version = "0.2.0"
 
 [package.edition]
 workspace = true

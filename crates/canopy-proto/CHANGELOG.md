@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/no-std-rs/canopy/compare/canopy-proto-v0.1.0...canopy-proto-v0.2.0) (2026-12-26)
+
+
+### Added
+
+* add zero-runtime no_std native async support ([#3](https://github.com/no-std-rs/canopy/issues/3)) ([bc1c744](https://github.com/no-std-rs/canopy/commit/bc1c744d75197ef1c77fc9d2fca732ed7f5cd3aa))
+* **api:** encode all verified per-car protocol quirks in library APIs ([362a34b](https://github.com/no-std-rs/canopy/commit/362a34b8ef91189f6228541976adb650b70f646a))
+
 ## [0.1.0](https://github.com/no-std-rs/canopy/compare/canopy-proto-v0.0.0...canopy-proto-v0.1.0) (2026-12-21)
 
 

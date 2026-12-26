@@ -26,7 +26,7 @@ description = "CANopy CLI: multi-brand OBD/UDS emulator server, clean read-only 
 keywords = ["obd2", "uds", "elm327", "automotive", "cli"]
 name = "canopy-cli"
 readme = "../../README.md"
-version = "0.1.0"
+version = "0.2.0"
 
 [package.edition]
 workspace = true
