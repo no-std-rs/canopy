@@ -3,29 +3,46 @@
 version = 4
 
 [[package]]
-dependencies = ["canopy-emu", "canopy-proto"]
 name = "canopy-adapters"
 version = "0.1.0"
+dependencies = [
+ "canopy-emu",
+ "canopy-proto",
+]
 
 [[package]]
-dependencies = ["canopy-db", "canopy-proto"]
 name = "canopy-capture"
 version = "0.1.0"
+dependencies = [
+ "canopy-db",
+ "canopy-proto",
+]
 
 [[package]]
-dependencies = ["canopy-adapters", "canopy-capture", "canopy-db", "canopy-emu", "canopy-proto"]
 name = "canopy-cli"
 version = "0.1.0"
+dependencies = [
+ "canopy-adapters",
+ "canopy-capture",
+ "canopy-db",
+ "canopy-emu",
+ "canopy-proto",
+]
 
 [[package]]
-dependencies = ["canopy-proto"]
 name = "canopy-db"
 version = "0.1.0"
+dependencies = [
+ "canopy-proto",
+]
 
 [[package]]
-dependencies = ["canopy-db", "canopy-proto"]
 name = "canopy-emu"
 version = "0.1.0"
+dependencies = [
+ "canopy-db",
+ "canopy-proto",
+]
 
 [[package]]
 name = "canopy-proto"

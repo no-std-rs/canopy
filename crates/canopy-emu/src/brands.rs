@@ -1211,7 +1211,10 @@ fn build_toyota_prius_plus() -> VehicleEmulator {
         main_body.kwp_locals.insert(0x12, vec![0x78, 0x60]);
         main_body.kwp_locals.insert(0x14, vec![0x8A, 0x00, 0x00]);
         for &did in &[0x2000u16, 0x2100, 0x2200, 0x2300] {
-            main_body.dids.entry(did).or_insert_with(|| vec![0xFFu8; 32]);
+            main_body
+                .dids
+                .entry(did)
+                .or_insert_with(|| vec![0xFFu8; 32]);
         }
         veh.ecus.push(main_body);
 
@@ -1236,7 +1239,10 @@ fn build_toyota_prius_plus() -> VehicleEmulator {
         smart_key.kwp_locals.insert(0x11, vec![0x18, 0x00]);
         smart_key.kwp_locals.insert(0x12, vec![0x20, 0xF0]);
         for &did in &[0x2000u16, 0x2100, 0x2200, 0x2300] {
-            smart_key.dids.entry(did).or_insert_with(|| vec![0xFFu8; 32]);
+            smart_key
+                .dids
+                .entry(did)
+                .or_insert_with(|| vec![0xFFu8; 32]);
         }
         veh.ecus.push(smart_key);
     }
@@ -2220,12 +2226,48 @@ fn build_bmw() -> VehicleEmulator {
     let mut veh = VehicleEmulator::new(Brand::Bmw, "BMW F30 328i", 2014, vin, hs, ecus);
     // Authentic BMW F/G-series ZGW/FEM Gateway Extended ISO-TP ECUs (`0x6F1:<ext>` -> `0x6<ext>:F1`)
     for &(short, long, subsys, ext, rx_id) in &[
-        ("GW_DME", "BMW Gateway DME (0x6F1:12)", "powertrain", 0x12u8, 0x612u16),
-        ("GW_EGS", "BMW Gateway EGS (0x6F1:18)", "powertrain", 0x18u8, 0x618u16),
-        ("GW_DSC", "BMW Gateway DSC (0x6F1:29)", "chassis", 0x29u8, 0x629u16),
-        ("GW_FEM", "BMW Gateway FEM/BDC (0x6F1:40)", "body", 0x40u8, 0x640u16),
-        ("GW_KOMBI", "BMW Gateway KOMBI (0x6F1:60)", "body", 0x60u8, 0x660u16),
-        ("GW_IHKA", "BMW Gateway IHKA (0x6F1:78)", "hvac", 0x78u8, 0x678u16),
+        (
+            "GW_DME",
+            "BMW Gateway DME (0x6F1:12)",
+            "powertrain",
+            0x12u8,
+            0x612u16,
+        ),
+        (
+            "GW_EGS",
+            "BMW Gateway EGS (0x6F1:18)",
+            "powertrain",
+            0x18u8,
+            0x618u16,
+        ),
+        (
+            "GW_DSC",
+            "BMW Gateway DSC (0x6F1:29)",
+            "chassis",
+            0x29u8,
+            0x629u16,
+        ),
+        (
+            "GW_FEM",
+            "BMW Gateway FEM/BDC (0x6F1:40)",
+            "body",
+            0x40u8,
+            0x640u16,
+        ),
+        (
+            "GW_KOMBI",
+            "BMW Gateway KOMBI (0x6F1:60)",
+            "body",
+            0x60u8,
+            0x660u16,
+        ),
+        (
+            "GW_IHKA",
+            "BMW Gateway IHKA (0x6F1:78)",
+            "hvac",
+            0x78u8,
+            0x678u16,
+        ),
     ] {
         let mut node = crate::ecu::EcuNode::from_config(std_ecu(
             short,

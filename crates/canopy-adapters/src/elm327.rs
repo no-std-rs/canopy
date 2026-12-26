@@ -294,7 +294,11 @@ impl VirtualElm327 {
             | "BI" | "KW" | "KW0" | "KW1" | "CSM0" | "CSM1" | "LP" => String::from("OK"),
             _ if at.starts_with("CV") && at.len() == 6 => match at[2..].parse::<u16>() {
                 Ok(cv) => {
-                    self.battery_volts_mv = if cv == 0 { 14200 } else { cv.saturating_mul(10) };
+                    self.battery_volts_mv = if cv == 0 {
+                        14200
+                    } else {
+                        cv.saturating_mul(10)
+                    };
                     String::from("OK")
                 }
                 Err(_) => String::from("?"),
@@ -567,7 +571,12 @@ impl VirtualElm327 {
         if filtered.is_empty() && self.vehicle.universal_capture {
             filtered = self
                 .vehicle
-                .exchange_universal_fallback(self.tx_header, self.rx_filter, effective_ea, req_bytes)
+                .exchange_universal_fallback(
+                    self.tx_header,
+                    self.rx_filter,
+                    effective_ea,
+                    req_bytes,
+                )
                 .into_iter()
                 .collect();
         }
@@ -607,7 +616,8 @@ impl VirtualElm327 {
         for reply in filtered {
             let reply_ea = reply.resp_ext_addr.or(effective_ea);
             if self.headers || !self.auto_format {
-                let frame_lines = self.encode_reply_frames(reply.response_id, reply_ea, &reply.payload);
+                let frame_lines =
+                    self.encode_reply_frames(reply.response_id, reply_ea, &reply.payload);
                 if !self.auto_format && !self.flow_control_auto && frame_lines.len() > 1 {
                     lines.push(frame_lines[0].clone());
                     self.pending_cf_frames.extend_from_slice(&frame_lines[1..]);
@@ -1034,7 +1044,8 @@ mod tests {
         assert!(bmw.handle_line("STCAF0").contains("OK"));
 
         // 2. STN2120 multi-bus protocol switching (MS-CAN, SW-CAN, CAN-FD, HS-CAN, ATSPDEF) + STPX
-        let mut jlr = VirtualElm327::new(build_brand_vehicle(Brand::Jlr).with_universal_capture(true));
+        let mut jlr =
+            VirtualElm327::new(build_brand_vehicle(Brand::Jlr).with_universal_capture(true));
         assert!(jlr.handle_line("ATE0").contains("OK"));
         assert!(jlr.handle_line("ATS0").contains("OK"));
         assert!(jlr.handle_line("ATH1").contains("OK"));
@@ -1060,21 +1071,33 @@ mod tests {
         assert_eq!(jlr.tx_header, CanId::Extended(0x18DA10F1));
         assert!(jlr.handle_line("ATCRA18DAF110").contains("OK"));
         let lr29 = jlr.handle_line("1902AF");
-        assert!(lr29.contains("18DAF110035902FF"), "bad 29-bit JLR reply: {lr29}");
+        assert!(
+            lr29.contains("18DAF110035902FF"),
+            "bad 29-bit JLR reply: {lr29}"
+        );
 
         assert!(jlr.handle_line("ATCP17").contains("OK"));
         assert!(jlr.handle_line("ATSHFC0076").contains("OK"));
         assert_eq!(jlr.tx_header, CanId::Extended(0x17FC0076));
         assert!(jlr.handle_line("ATCRA17FE0076").contains("OK"));
         let vag29 = jlr.handle_line("22F190");
-        assert!(vag29.contains("17FE0076101462F190"), "bad 29-bit VAG reply: {vag29}");
+        assert!(
+            vag29.contains("17FE0076101462F190"),
+            "bad 29-bit VAG reply: {vag29}"
+        );
 
         // 4. Stateful universal capture: arbitrary DID write persists and reads back on materialized ECU
         let rd0 = jlr.handle_line("22ABCD");
-        assert!(rd0.contains("62ABCD00000000"), "expected auto-seeded DID: {rd0}");
+        assert!(
+            rd0.contains("62ABCD00000000"),
+            "expected auto-seeded DID: {rd0}"
+        );
         let wr = jlr.handle_line("2EABCDCAFE");
         assert!(wr.contains("6EABCD"), "expected write ack: {wr}");
         let rd1 = jlr.handle_line("22ABCD");
-        assert!(rd1.contains("62ABCDCAFE"), "expected persisted write: {rd1}");
+        assert!(
+            rd1.contains("62ABCDCAFE"),
+            "expected persisted write: {rd1}"
+        );
     }
 }

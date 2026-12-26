@@ -254,7 +254,9 @@ impl VehicleEmulator {
                     && e.ext_addr == ext_addr
                     && rx_filter_hint.is_none_or(|rx| e.cfg.response_id == rx)
             })
-            .unwrap_or_else(|| self.materialize_universal_ecu(request_id, rx_filter_hint, ext_addr));
+            .unwrap_or_else(|| {
+                self.materialize_universal_ecu(request_id, rx_filter_hint, ext_addr)
+            });
         self.dispatch_single_ecu(idx, request_id, payload, false)
     }
 
@@ -354,8 +356,7 @@ impl VehicleEmulator {
                     DiscrepancyKind::UnsupportedPid | DiscrepancyKind::UnsupportedDid
                 )
                 && (suppress_functional_nrc
-                    || (payload.first() == Some(&0x01)
-                        && kind == DiscrepancyKind::UnsupportedPid));
+                    || (payload.first() == Some(&0x01) && kind == DiscrepancyKind::UnsupportedPid));
             if defer_functional {
                 deferred_functional_discs.push(rec);
             } else {

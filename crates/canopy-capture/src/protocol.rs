@@ -429,7 +429,11 @@ mod tests {
             target: CanId,
             payload: &[u8],
         ) -> Result<Vec<(CanId, Vec<u8>)>, String> {
-            Ok(self.handle(payload).into_iter().map(|p| (target, p)).collect())
+            Ok(self
+                .handle(payload)
+                .into_iter()
+                .map(|p| (target, p))
+                .collect())
         }
         fn exchange_extended(
             &mut self,
@@ -528,7 +532,9 @@ mod tests {
         let exp = toyota_a8_read_expanded(&mut bus, &toy_mb, 0x12, Some(&tbl)).unwrap();
         assert_eq!(exp, vec![0x20, 0x00, 0x05]);
         // Short (compressed) 2-byte write is caught client-side before sending!
-        assert!(toyota_a8_write_expanded(&mut bus, &toy_mb, 0x12, &[0x40, 0x03], Some(&tbl)).is_err());
+        assert!(
+            toyota_a8_write_expanded(&mut bus, &toy_mb, 0x12, &[0x40, 0x03], Some(&tbl)).is_err()
+        );
         // Full 3-byte expanded write succeeds and reads back expanded!
         let rb = toyota_a8_write_expanded(&mut bus, &toy_mb, 0x12, &[0x40, 0x00, 0x03], Some(&tbl))
             .unwrap()

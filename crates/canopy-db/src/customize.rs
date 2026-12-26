@@ -1828,7 +1828,12 @@ mod tests {
 
         // Turn auto-recirc OFF -> expanded becomes 80 00 04 08 -> compresses back to 80 04 08
         let off = recirc.find_mode("off").unwrap();
-        assert!(recirc.read.unwrap().apply(&mut expanded[..4], off.write_val));
+        assert!(
+            recirc
+                .read
+                .unwrap()
+                .apply(&mut expanded[..4], off.write_val)
+        );
         assert_eq!(&expanded[..4], &[0x80, 0x00, 0x04, 0x08]);
         let mut wire = [0u8; 8];
         let wn = toyota_compress_for_a8_mask(&expanded[..4], mask81, &mut wire).unwrap();
@@ -1842,7 +1847,12 @@ mod tests {
             lookup_comfort_setting(GarageVehicle::PriusPlus, "interior-light-timer").unwrap();
         assert_eq!(timer.decode_mode(&expanded[..n12]).unwrap().slug, "7.5s");
         let s15 = timer.find_mode("15s").unwrap();
-        assert!(timer.read.unwrap().apply(&mut expanded[..n12], s15.write_val));
+        assert!(
+            timer
+                .read
+                .unwrap()
+                .apply(&mut expanded[..n12], s15.write_val)
+        );
         assert_eq!(&expanded[..n12], &[0x38, 0x60, 0x00, 0x00]);
 
         // Verify Meter 7C0 21 A7 (60 -> passenger off -> 20)
@@ -1854,7 +1864,11 @@ mod tests {
         assert_eq!(drv.decode_mode(&a7).unwrap().slug, "off");
         assert_eq!(pas.decode_mode(&a7).unwrap().slug, "on");
         assert_eq!(rear.decode_mode(&a7).unwrap().slug, "on");
-        assert!(pas.read.unwrap().apply(&mut a7, pas.find_mode("off").unwrap().write_val));
+        assert!(
+            pas.read
+                .unwrap()
+                .apply(&mut a7, pas.find_mode("off").unwrap().write_val)
+        );
         assert_eq!(a7, [0x20]);
     }
 }

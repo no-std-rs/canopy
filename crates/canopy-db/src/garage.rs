@@ -2421,18 +2421,54 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x0B, label: "2005" },
-            JlrCcfEnumVal { raw: 0x0D, label: "2006" },
-            JlrCcfEnumVal { raw: 0x0F, label: "2007" },
-            JlrCcfEnumVal { raw: 0x11, label: "2008" },
-            JlrCcfEnumVal { raw: 0x13, label: "2009" },
-            JlrCcfEnumVal { raw: 0x15, label: "2010" },
-            JlrCcfEnumVal { raw: 0x16, label: "2010.5" },
-            JlrCcfEnumVal { raw: 0x17, label: "2011" },
-            JlrCcfEnumVal { raw: 0x18, label: "2011.5" },
-            JlrCcfEnumVal { raw: 0x19, label: "2012" },
-            JlrCcfEnumVal { raw: 0x1A, label: "2012.5" },
-            JlrCcfEnumVal { raw: 0x1B, label: "2013" },
+            JlrCcfEnumVal {
+                raw: 0x0B,
+                label: "2005",
+            },
+            JlrCcfEnumVal {
+                raw: 0x0D,
+                label: "2006",
+            },
+            JlrCcfEnumVal {
+                raw: 0x0F,
+                label: "2007",
+            },
+            JlrCcfEnumVal {
+                raw: 0x11,
+                label: "2008",
+            },
+            JlrCcfEnumVal {
+                raw: 0x13,
+                label: "2009",
+            },
+            JlrCcfEnumVal {
+                raw: 0x15,
+                label: "2010",
+            },
+            JlrCcfEnumVal {
+                raw: 0x16,
+                label: "2010.5",
+            },
+            JlrCcfEnumVal {
+                raw: 0x17,
+                label: "2011",
+            },
+            JlrCcfEnumVal {
+                raw: 0x18,
+                label: "2011.5",
+            },
+            JlrCcfEnumVal {
+                raw: 0x19,
+                label: "2012",
+            },
+            JlrCcfEnumVal {
+                raw: 0x1A,
+                label: "2012.5",
+            },
+            JlrCcfEnumVal {
+                raw: 0x1B,
+                label: "2013",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2444,13 +2480,34 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: b'A', label: "2010" },
-            JlrCcfEnumVal { raw: b'B', label: "2011" },
-            JlrCcfEnumVal { raw: b'C', label: "2012" },
-            JlrCcfEnumVal { raw: b'D', label: "2013" },
-            JlrCcfEnumVal { raw: b'E', label: "2014" },
-            JlrCcfEnumVal { raw: b'F', label: "2015" },
-            JlrCcfEnumVal { raw: b'G', label: "2016" },
+            JlrCcfEnumVal {
+                raw: b'A',
+                label: "2010",
+            },
+            JlrCcfEnumVal {
+                raw: b'B',
+                label: "2011",
+            },
+            JlrCcfEnumVal {
+                raw: b'C',
+                label: "2012",
+            },
+            JlrCcfEnumVal {
+                raw: b'D',
+                label: "2013",
+            },
+            JlrCcfEnumVal {
+                raw: b'E',
+                label: "2014",
+            },
+            JlrCcfEnumVal {
+                raw: b'F',
+                label: "2015",
+            },
+            JlrCcfEnumVal {
+                raw: b'G',
+                label: "2016",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2462,8 +2519,14 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Manual" },
-            JlrCcfEnumVal { raw: 0x02, label: "Automatic" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Manual",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Automatic",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2475,9 +2538,18 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0x07,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Naturally Aspirated" },
-            JlrCcfEnumVal { raw: 0x02, label: "Turbocharged" },
-            JlrCcfEnumVal { raw: 0x03, label: "Supercharged" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Naturally Aspirated",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Turbocharged",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "Supercharged",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2489,15 +2561,42 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xF8,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x08, label: "Petrol V8 (AJ-V8)" },
-            JlrCcfEnumVal { raw: 0x10, label: "Diesel V6 (TDV6 / SDV6)" },
-            JlrCcfEnumVal { raw: 0x18, label: "4.0L V6 Cologne NA" },
-            JlrCcfEnumVal { raw: 0x20, label: "V12" },
-            JlrCcfEnumVal { raw: 0x28, label: "Diesel V8 (TDV8)" },
-            JlrCcfEnumVal { raw: 0x40, label: "AJ33 4.2L V8 Petrol" },
-            JlrCcfEnumVal { raw: 0x50, label: "Cleveland 3.0L V6" },
-            JlrCcfEnumVal { raw: 0x60, label: "AJ133 5.0L V8 Petrol" },
-            JlrCcfEnumVal { raw: 0x80, label: "AJ126 3.0L V6 Petrol" },
+            JlrCcfEnumVal {
+                raw: 0x08,
+                label: "Petrol V8 (AJ-V8)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x10,
+                label: "Diesel V6 (TDV6 / SDV6)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x18,
+                label: "4.0L V6 Cologne NA",
+            },
+            JlrCcfEnumVal {
+                raw: 0x20,
+                label: "V12",
+            },
+            JlrCcfEnumVal {
+                raw: 0x28,
+                label: "Diesel V8 (TDV8)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x40,
+                label: "AJ33 4.2L V8 Petrol",
+            },
+            JlrCcfEnumVal {
+                raw: 0x50,
+                label: "Cleveland 3.0L V6",
+            },
+            JlrCcfEnumVal {
+                raw: 0x60,
+                label: "AJ133 5.0L V8 Petrol",
+            },
+            JlrCcfEnumVal {
+                raw: 0x80,
+                label: "AJ126 3.0L V6 Petrol",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2509,8 +2608,14 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0x10,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x00, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x10, label: "Fitted" },
+            JlrCcfEnumVal {
+                raw: 0x00,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x10,
+                label: "Fitted",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2522,8 +2627,14 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0x04,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x00, label: "Coil / Not Fitted" },
-            JlrCcfEnumVal { raw: 0x04, label: "4-Corner Air Suspension" },
+            JlrCcfEnumVal {
+                raw: 0x00,
+                label: "Coil / Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x04,
+                label: "4-Corner Air Suspension",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2535,8 +2646,14 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0x08,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x00, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x08, label: "Fitted" },
+            JlrCcfEnumVal {
+                raw: 0x00,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x08,
+                label: "Fitted",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2548,9 +2665,18 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0x07,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "TPMS Fitted" },
-            JlrCcfEnumVal { raw: 0x02, label: "Deflation Warning Fitted" },
-            JlrCcfEnumVal { raw: 0x03, label: "Not Fitted" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "TPMS Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Deflation Warning Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "Not Fitted",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2562,8 +2688,14 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "LHD" },
-            JlrCcfEnumVal { raw: 0x02, label: "RHD" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "LHD",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "RHD",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2575,8 +2707,14 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xE0,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x20, label: "6-Speed (ZF 6HP28)" },
-            JlrCcfEnumVal { raw: 0x40, label: "8-Speed (ZF 8HP70)" },
+            JlrCcfEnumVal {
+                raw: 0x20,
+                label: "6-Speed (ZF 6HP28)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x40,
+                label: "8-Speed (ZF 8HP70)",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2588,10 +2726,22 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xE0,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x20, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x40, label: "Standard Cruise" },
-            JlrCcfEnumVal { raw: 0x60, label: "Adaptive Cruise (ACC)" },
-            JlrCcfEnumVal { raw: 0x80, label: "ACC with Queue Assist" },
+            JlrCcfEnumVal {
+                raw: 0x20,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x40,
+                label: "Standard Cruise",
+            },
+            JlrCcfEnumVal {
+                raw: 0x60,
+                label: "Adaptive Cruise (ACC)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x80,
+                label: "ACC with Queue Assist",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2603,8 +2753,14 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0x01,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x00, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x01, label: "Fitted" },
+            JlrCcfEnumVal {
+                raw: 0x00,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Fitted",
+            },
         ],
     },
     // EUCD / Extended CCF block (bytes 196..448 of `22 E3 0E` or `0..252` of `22 E6 21`)
@@ -2617,11 +2773,26 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Halogen Fixed" },
-            JlrCcfEnumVal { raw: 0x02, label: "Halogen Manual Level" },
-            JlrCcfEnumVal { raw: 0x03, label: "Bi-Xenon Auto Level" },
-            JlrCcfEnumVal { raw: 0x04, label: "Bi-Xenon AFS Bending" },
-            JlrCcfEnumVal { raw: 0x05, label: "AFS Static Bending + Auto Level" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Halogen Fixed",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Halogen Manual Level",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "Bi-Xenon Auto Level",
+            },
+            JlrCcfEnumVal {
+                raw: 0x04,
+                label: "Bi-Xenon AFS Bending",
+            },
+            JlrCcfEnumVal {
+                raw: 0x05,
+                label: "AFS Static Bending + Auto Level",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2633,10 +2804,22 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "None" },
-            JlrCcfEnumVal { raw: 0x02, label: "Keyless Entry & Start" },
-            JlrCcfEnumVal { raw: 0x03, label: "Keyless Start Only" },
-            JlrCcfEnumVal { raw: 0x04, label: "Keyless Entry & Start (Passive)" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "None",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Keyless Entry & Start",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "Keyless Start Only",
+            },
+            JlrCcfEnumVal {
+                raw: 0x04,
+                label: "Keyless Entry & Start (Passive)",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2648,9 +2831,18 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x02, label: "FFH (Booster Only)" },
-            JlrCcfEnumVal { raw: 0x03, label: "FFPH (Parking Heater / Timed)" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "FFH (Booster Only)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "FFPH (Parking Heater / Timed)",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2662,9 +2854,18 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x03, label: "BSM Radar" },
-            JlrCcfEnumVal { raw: 0x06, label: "BSM + Rear Traffic Detection" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "BSM Radar",
+            },
+            JlrCcfEnumVal {
+                raw: 0x06,
+                label: "BSM + Rear Traffic Detection",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2676,10 +2877,22 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "None" },
-            JlrCcfEnumVal { raw: 0x02, label: "Rear Only" },
-            JlrCcfEnumVal { raw: 0x03, label: "Front & Rear" },
-            JlrCcfEnumVal { raw: 0x04, label: "Front, Corner & Rear" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "None",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Rear Only",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "Front & Rear",
+            },
+            JlrCcfEnumVal {
+                raw: 0x04,
+                label: "Front, Corner & Rear",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2691,8 +2904,14 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x02, label: "Fitted" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Fitted",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2704,8 +2923,14 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Without Memory" },
-            JlrCcfEnumVal { raw: 0x02, label: "With Memory" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Without Memory",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "With Memory",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2717,10 +2942,22 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x02, label: "Surround Cameras (IPMB)" },
-            JlrCcfEnumVal { raw: 0x04, label: "Rear Camera Only" },
-            JlrCcfEnumVal { raw: 0x06, label: "Rear Camera Only (MY14+)" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Surround Cameras (IPMB)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x04,
+                label: "Rear Camera Only",
+            },
+            JlrCcfEnumVal {
+                raw: 0x06,
+                label: "Rear Camera Only (MY14+)",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2732,15 +2969,42 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "No Audio" },
-            JlrCcfEnumVal { raw: 0x02, label: "Base (6 Speakers)" },
-            JlrCcfEnumVal { raw: 0x03, label: "High (8 Speakers)" },
-            JlrCcfEnumVal { raw: 0x04, label: "Premium Harman/Kardon (12+ Speakers)" },
-            JlrCcfEnumVal { raw: 0x05, label: "Base (4 Speakers)" },
-            JlrCcfEnumVal { raw: 0x08, label: "Base Audio (MY12+)" },
-            JlrCcfEnumVal { raw: 0x09, label: "High Audio (MY12+)" },
-            JlrCcfEnumVal { raw: 0x10, label: "Premium Audio (MY12+)" },
-            JlrCcfEnumVal { raw: 0x11, label: "Midline Audio (MY12+)" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "No Audio",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Base (6 Speakers)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "High (8 Speakers)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x04,
+                label: "Premium Harman/Kardon (12+ Speakers)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x05,
+                label: "Base (4 Speakers)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x08,
+                label: "Base Audio (MY12+)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x09,
+                label: "High Audio (MY12+)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x10,
+                label: "Premium Audio (MY12+)",
+            },
+            JlrCcfEnumVal {
+                raw: 0x11,
+                label: "Midline Audio (MY12+)",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2752,16 +3016,46 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x02, label: "Europe" },
-            JlrCcfEnumVal { raw: 0x03, label: "Japan" },
-            JlrCcfEnumVal { raw: 0x04, label: "USA / Canada" },
-            JlrCcfEnumVal { raw: 0x05, label: "Australia" },
-            JlrCcfEnumVal { raw: 0x11, label: "Middle East" },
-            JlrCcfEnumVal { raw: 0x12, label: "China" },
-            JlrCcfEnumVal { raw: 0x13, label: "South Africa" },
-            JlrCcfEnumVal { raw: 0x14, label: "Russia" },
-            JlrCcfEnumVal { raw: 0x15, label: "South America" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Europe",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "Japan",
+            },
+            JlrCcfEnumVal {
+                raw: 0x04,
+                label: "USA / Canada",
+            },
+            JlrCcfEnumVal {
+                raw: 0x05,
+                label: "Australia",
+            },
+            JlrCcfEnumVal {
+                raw: 0x11,
+                label: "Middle East",
+            },
+            JlrCcfEnumVal {
+                raw: 0x12,
+                label: "China",
+            },
+            JlrCcfEnumVal {
+                raw: 0x13,
+                label: "South Africa",
+            },
+            JlrCcfEnumVal {
+                raw: 0x14,
+                label: "Russia",
+            },
+            JlrCcfEnumVal {
+                raw: 0x15,
+                label: "South America",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2773,12 +3067,30 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x02, label: "Handsfree" },
-            JlrCcfEnumVal { raw: 0x03, label: "Handsfree + SMS" },
-            JlrCcfEnumVal { raw: 0x04, label: "Handsfree + Audio Streaming" },
-            JlrCcfEnumVal { raw: 0x05, label: "Handsfree + Voice + USB" },
-            JlrCcfEnumVal { raw: 0x07, label: "Bluetooth Autostreaming" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Handsfree",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "Handsfree + SMS",
+            },
+            JlrCcfEnumVal {
+                raw: 0x04,
+                label: "Handsfree + Audio Streaming",
+            },
+            JlrCcfEnumVal {
+                raw: 0x05,
+                label: "Handsfree + Voice + USB",
+            },
+            JlrCcfEnumVal {
+                raw: 0x07,
+                label: "Bluetooth Autostreaming",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2790,9 +3102,18 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x02, label: "Single Front Camera" },
-            JlrCcfEnumVal { raw: 0x03, label: "Dual Front Cameras" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Single Front Camera",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "Dual Front Cameras",
+            },
         ],
     },
     JlrCcfFieldSpec {
@@ -2804,10 +3125,22 @@ pub const L319_CCF_FIELDS: &[JlrCcfFieldSpec] = &[
         mask: 0xFF,
         is_ascii: false,
         values: &[
-            JlrCcfEnumVal { raw: 0x01, label: "Not Fitted" },
-            JlrCcfEnumVal { raw: 0x02, label: "Right Only" },
-            JlrCcfEnumVal { raw: 0x03, label: "Left Only" },
-            JlrCcfEnumVal { raw: 0x04, label: "Left & Right" },
+            JlrCcfEnumVal {
+                raw: 0x01,
+                label: "Not Fitted",
+            },
+            JlrCcfEnumVal {
+                raw: 0x02,
+                label: "Right Only",
+            },
+            JlrCcfEnumVal {
+                raw: 0x03,
+                label: "Left Only",
+            },
+            JlrCcfEnumVal {
+                raw: 0x04,
+                label: "Left & Right",
+            },
         ],
     },
 ];

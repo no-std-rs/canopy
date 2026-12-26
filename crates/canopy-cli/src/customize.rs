@@ -1376,7 +1376,9 @@ pub fn execute_toyota_a8_writes(
         wpdu.extend_from_slice(&expanded);
 
         let addr = spec_ecu_address(spec);
-        let a8_tbl = a8_cache.get(&(spec.tx_id, spec.ext_addr)).map(Vec::as_slice);
+        let a8_tbl = a8_cache
+            .get(&(spec.tx_id, spec.ext_addr))
+            .map(Vec::as_slice);
         let (ok, status, after_slug) =
             match toyota_a8_write_expanded(bus, &addr, spec.write_lid, &expanded, a8_tbl) {
                 Ok(rb_opt) => {
@@ -1388,8 +1390,7 @@ pub fn execute_toyota_a8_writes(
                             .decode_mode(&verified_exp)
                             .map(|m| m.slug.to_string())
                             .or_else(|| {
-                                spec.decode_raw(&verified_exp)
-                                    .map(|r| format!("0x{r:02X}"))
+                                spec.decode_raw(&verified_exp).map(|r| format!("0x{r:02X}"))
                             });
                         if d.as_deref() == Some(mode.slug) {
                             st = format!("OK (verified 21 {:02X} = {})", rd.read_lid, mode.slug);

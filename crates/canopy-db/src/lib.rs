@@ -28,8 +28,8 @@ pub use builtin::{
 };
 pub use customize::{
     COMFORT_SETTINGS, ComfortSettingSpec, ComfortWriteStyle, CustomizeMode, KwpBitfieldRead,
-    comfort_settings_for, find_toyota_a8_mask, lookup_comfort_setting,
-    toyota_a8_supports_bitfield, toyota_compress_for_a8_mask, toyota_expand_for_a8_mask,
+    comfort_settings_for, find_toyota_a8_mask, lookup_comfort_setting, toyota_a8_supports_bitfield,
+    toyota_compress_for_a8_mask, toyota_expand_for_a8_mask,
 };
 pub use garage::{
     GARAGE_PASSIVE_SIGNALS, GARAGE_SIGNALS, GarageSignalSpec, GarageVehicle, JlrCcfBlock,
