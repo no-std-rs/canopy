@@ -112,6 +112,9 @@ pub struct EcuNode {
     /// Optional asymmetric response extended address byte (e.g. BMW `0x6F1` gateway replies with `Some(0xF1)` on `0x6xx`).
     /// When `None`, replies echo `ext_addr`.
     pub resp_ext_addr: Option<u8>,
+    /// When true (used by `--universal` capture mode), unknown `22` DIDs / `21` LIDs auto-seed
+    /// stateful 4-byte RAM buffers so arbitrary coding writes (`2E`/`3B`/`3D`) persist and verify.
+    pub universal_permissive: bool,
 }
 
 impl EcuNode {
@@ -216,6 +219,7 @@ impl EcuNode {
             toyota_a8: BTreeMap::new(),
             ext_addr: None,
             resp_ext_addr: None,
+            universal_permissive: false,
         }
     }
 
@@ -698,8 +702,8 @@ impl EcuNode {
             );
         }
         // KWP2000-on-CAN diagnostic sessions (no suppress-positive-response bit):
-        // 0x81 (Standard), 0x89 (VAG/Porsche Extended), 0x92 (Mercedes/FCA), 0xC0 (Nissan/Renault/PSA).
-        if matches!(req[1], 0x81 | 0x89 | 0x92 | 0xC0) {
+        // 0x81 (Standard), 0x89 (VAG/Porsche Extended), 0x92 (Mercedes/FCA), 0xC0 (Nissan/Renault/PSA), 0xFA (Nissan Cluster).
+        if matches!(req[1], 0x81 | 0x89 | 0x92 | 0xC0 | 0xFA) {
             self.session = if req[1] == 0x81 {
                 self.security_unlocked = false;
                 EcuSession::Default
@@ -710,6 +714,16 @@ impl EcuNode {
                 .insert(did::ACTIVE_DIAGNOSTIC_SESSION, vec![req[1]]);
             return EcuReply {
                 response_bytes: vec![0x50, req[1]],
+                suppress_response: false,
+                discrepancy: None,
+            };
+        }
+        if self.universal_permissive && !matches!(req[1] & 0x7F, 0x01..=0x03) {
+            self.session = EcuSession::Extended;
+            self.dids
+                .insert(did::ACTIVE_DIAGNOSTIC_SESSION, vec![req[1]]);
+            return EcuReply {
+                response_bytes: vec![0x50, req[1], 0x00, 0x32, 0x01, 0xF4],
                 suppress_response: false,
                 discrepancy: None,
             };
@@ -987,7 +1001,7 @@ impl EcuNode {
         }
     }
 
-    fn handle_kwp_read_local_id(&self, req: &[u8]) -> EcuReply {
+    fn handle_kwp_read_local_id(&mut self, req: &[u8]) -> EcuReply {
         if req.len() < 2 {
             return Self::nrc(
                 0x21,
@@ -1026,6 +1040,17 @@ impl EcuNode {
                     )
                 }
             }
+            _ if self.universal_permissive => {
+                let seeded = vec![0x00u8; 4];
+                self.kwp_locals.insert(lid, seeded.clone());
+                let mut out = vec![0x61, lid];
+                out.extend_from_slice(&seeded);
+                EcuReply {
+                    response_bytes: out,
+                    suppress_response: false,
+                    discrepancy: None,
+                }
+            }
             // 0x01 = Generic KWP powertrain live telemetry block (RPM, coolant, battery)
             0x01 => {
                 let mut out = vec![0x61, 0x01];
@@ -1062,7 +1087,7 @@ impl EcuNode {
         }
     }
 
-    fn handle_uds_read_did(&self, req: &[u8]) -> EcuReply {
+    fn handle_uds_read_did(&mut self, req: &[u8]) -> EcuReply {
         if req.len() < 3 || !(req.len() - 1).is_multiple_of(2) {
             return Self::nrc(
                 0x22,
@@ -1079,6 +1104,12 @@ impl EcuNode {
                 out.push(hi);
                 out.push(lo);
                 out.extend_from_slice(&val);
+            } else if self.universal_permissive {
+                let seeded = vec![0x00u8; 4];
+                self.dids.insert(id, seeded.clone());
+                out.push(hi);
+                out.push(lo);
+                out.extend_from_slice(&seeded);
             } else {
                 missing.push(id);
             }

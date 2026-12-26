@@ -141,16 +141,24 @@ impl EcuNode {
         let alfid = req[1];
         let addr_len = (alfid & 0x0F) as usize;
         let size_len = ((alfid >> 4) & 0x0F) as usize;
-        if addr_len == 0 || size_len == 0 || req.len() < 2 + addr_len + size_len {
-            return Self::nrc(
-                0x23,
-                NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
-                DiscrepancyKind::MalformedRequest,
-                "UDS 0x23 invalid ALFID length",
-            );
-        }
-        let addr = Self::parse_be_uint(&req[2..2 + addr_len]) as usize;
-        let size = Self::parse_be_uint(&req[2 + addr_len..2 + addr_len + size_len]) as usize;
+        // KWP2000 / Nissan 0x23 <4-byte addr> <2-byte size> (no ALFID byte, e.g. Leaf cluster 23 04 00 02 3E 00 04)
+        let (addr, size) = if size_len == 0 && req.len() >= 6 {
+            let a = Self::parse_be_uint(&req[1..5]) as usize;
+            let s = Self::parse_be_uint(&req[5..]) as usize;
+            (a, s)
+        } else {
+            if addr_len == 0 || size_len == 0 || req.len() < 2 + addr_len + size_len {
+                return Self::nrc(
+                    0x23,
+                    NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
+                    DiscrepancyKind::MalformedRequest,
+                    "UDS 0x23 invalid ALFID length",
+                );
+            }
+            let a = Self::parse_be_uint(&req[2..2 + addr_len]) as usize;
+            let s = Self::parse_be_uint(&req[2 + addr_len..2 + addr_len + size_len]) as usize;
+            (a, s)
+        };
         let start = addr % self.memory.len();
         if size == 0 || start + size > self.memory.len() {
             return Self::nrc(
@@ -175,7 +183,7 @@ impl EcuNode {
                 "UDS 0x3D requires ALFID + address + size + data",
             );
         }
-        if !self.security_unlocked {
+        if !self.security_unlocked && !self.universal_permissive {
             return Self::nrc(
                 0x3D,
                 NegativeResponseCode::SecurityAccessDenied,
@@ -186,6 +194,31 @@ impl EcuNode {
         let alfid = req[1];
         let addr_len = (alfid & 0x0F) as usize;
         let size_len = ((alfid >> 4) & 0x0F) as usize;
+        // KWP2000 / Nissan 0x3D <4-byte addr> <data...> (no ALFID byte, e.g. Leaf cluster 3D 04 00 02 3E ...)
+        if size_len == 0 && req.len() >= 6 {
+            let addr = Self::parse_be_uint(&req[1..5]) as usize;
+            let data = &req[5..];
+            let start = addr % self.memory.len();
+            if data.is_empty() || start + data.len() > self.memory.len() {
+                return Self::nrc(
+                    0x3D,
+                    NegativeResponseCode::RequestOutOfRange,
+                    DiscrepancyKind::MalformedRequest,
+                    "KWP 0x3D range out of bounds",
+                );
+            }
+            self.memory[start..start + data.len()].copy_from_slice(data);
+            let mut out = vec![0x7D];
+            out.extend_from_slice(&req[1..5]);
+            return self.mut_reply(
+                out,
+                false,
+                format!(
+                    "KWP 0x3D WriteMemory(addr=0x{addr:X}, len={}) in sandbox",
+                    data.len()
+                ),
+            );
+        }
         let hdr = 2 + addr_len + size_len;
         if addr_len == 0 || size_len == 0 || req.len() < hdr {
             return Self::nrc(

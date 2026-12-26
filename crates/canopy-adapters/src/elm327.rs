@@ -738,10 +738,22 @@ impl VirtualElm327 {
                 .into_iter()
                 .collect();
         }
-        let filtered: Vec<_> = replies
+        let mut filtered: Vec<_> = replies
             .into_iter()
             .filter(|r| self.rx_filter.is_none_or(|f| f == r.response_id))
             .collect();
+        if filtered.is_empty() && self.vehicle.universal_capture {
+            filtered = self
+                .vehicle
+                .exchange_universal_fallback(
+                    self.tx_header,
+                    self.rx_filter,
+                    effective_ea,
+                    &req_bytes,
+                )
+                .into_iter()
+                .collect();
+        }
 
         if filtered.is_empty() {
             return String::from("NO DATA");
@@ -800,7 +812,13 @@ impl VirtualElm327 {
                         }
                     }
                 } else {
-                    let mut tx = IsoTpTx::new(reply.response_id, &reply.payload, 0x55);
+                    // Use 0x00 ISO 15765-2 padding on 29-bit CAN so 3rd-party 29-bit DTC parsers
+                    // never misinterpret 0x55 fill bytes as a phantom C155555 fault code.
+                    let pad = match reply.response_id {
+                        CanId::Extended(_) => 0x00,
+                        CanId::Standard(_) => 0x55,
+                    };
+                    let mut tx = IsoTpTx::new(reply.response_id, &reply.payload, pad);
                     while let Some(frame) = tx.next_frame() {
                         let data_str = format_hex(frame.payload(), self.spaces);
                         if self.headers {
@@ -1165,5 +1183,13 @@ mod tests {
         assert!(jlr.handle_line("ATCRA17FE0076").contains("OK"));
         let vag29 = jlr.handle_line("22F190");
         assert!(vag29.contains("17FE0076101462F190"), "bad 29-bit VAG reply: {vag29}");
+
+        // 4. Stateful universal capture: arbitrary DID write persists and reads back on materialized ECU
+        let rd0 = jlr.handle_line("22ABCD");
+        assert!(rd0.contains("62ABCD00000000"), "expected auto-seeded DID: {rd0}");
+        let wr = jlr.handle_line("2EABCDCAFE");
+        assert!(wr.contains("6EABCD"), "expected write ack: {wr}");
+        let rd1 = jlr.handle_line("22ABCD");
+        assert!(rd1.contains("62ABCDCAFE"), "expected persisted write: {rd1}");
     }
 }

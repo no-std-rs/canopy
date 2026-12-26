@@ -128,10 +128,14 @@ impl VehicleEmulator {
         self
     }
 
-    /// Enable omniscient universal capture mode (synthesizes valid positive UDS/KWP replies
-    /// for any unrouted 11-bit, 29-bit, MS-CAN, SW-CAN, CAN-FD, or extended-address ECU probe).
+    /// Enable omniscient stateful universal capture mode (dynamically materializes real stateful
+    /// `EcuNode`s for any unrouted 11-bit, 29-bit, MS-CAN, SW-CAN, CAN-FD, or extended-address ECU
+    /// and enables auto-seeded stateful DID/LID storage so arbitrary coding writes persist & verify).
     pub fn with_universal_capture(mut self, enabled: bool) -> Self {
         self.universal_capture = enabled;
+        for ecu in &mut self.ecus {
+            ecu.universal_permissive = enabled;
+        }
         self
     }
 
@@ -223,8 +227,9 @@ impl VehicleEmulator {
         }
     }
 
-    /// Synthesize a clean positive diagnostic reply for an unrouted CAN ID when
-    /// `self.universal_capture` is enabled (omniscient protocol/DID harvesting mode).
+    /// Dynamically materialize a real stateful `EcuNode` on first contact for an unrouted
+    /// CAN ID (or `(CAN ID, ext_addr)`) when `self.universal_capture` is enabled, then execute
+    /// the request statefully so subsequent `22`/`2E`/`21`/`3B`/`19`/`14`/`27` exchanges persist.
     pub fn exchange_universal_fallback(
         &mut self,
         request_id: CanId,
@@ -235,100 +240,89 @@ impl VehicleEmulator {
         if !self.universal_capture || payload.is_empty() {
             return None;
         }
-        let response_id = rx_filter_hint.unwrap_or_else(|| match request_id {
-            CanId::Standard(0x6F1) => {
-                let ea = ext_addr.unwrap_or(0x12) as u16;
-                CanId::Standard(0x600 | ea)
-            }
-            CanId::Standard(id) if id <= 0x7F7 => CanId::Standard(id + 8),
-            CanId::Standard(id) => CanId::Standard(id),
-            CanId::Extended(id) => {
-                // ISO 15765-2 normal fixed 29-bit: 0x18DA<TA><SA> -> 0x18DA<SA><TA>
-                let pfx = id & 0xFFFF_0000;
-                if (id & 0x00FF_0000) == 0x00DA_0000 {
-                    let ta = (id >> 8) & 0xFF;
-                    let sa = id & 0xFF;
-                    CanId::Extended(pfx | (sa << 8) | ta)
-                } else if (id & 0xFFFF_FF00) == 0x17FC_0000 {
-                    // VAG 29-bit EVO: 0x17FC00xx -> 0x17FE00xx
-                    CanId::Extended(0x17FE_0000 | (id & 0xFF))
-                } else {
-                    CanId::Extended(id.saturating_add(8))
-                }
-            }
+        let allow_mutations = self.mode == EmulatorMode::OracleFullActions;
+        let existing_idx = self.ecus.iter().position(|e| {
+            e.cfg.request_id == request_id
+                && e.ext_addr == ext_addr
+                && rx_filter_hint.is_none_or(|rx| e.cfg.response_id == rx)
         });
-        let resp_ext_addr = match (request_id, ext_addr) {
-            (CanId::Standard(0x6F1), Some(_)) => Some(0xF1),
-            (_, ea) => ea,
-        };
-        let sid = payload[0];
-        let sub = payload.get(1).copied().unwrap_or(0);
-        let resp_bytes = match sid {
-            0x10 => alloc::vec![0x50, sub, 0x00, 0x32, 0x01, 0xF4],
-            0x11 => alloc::vec![0x51, sub],
-            0x13 => alloc::vec![0x53, 0x00],
-            0x14 => alloc::vec![0x54],
-            0x17 => alloc::vec![0x57, 0x00],
-            0x18 => alloc::vec![0x58, 0x00],
-            0x19 => match sub {
-                0x01 => alloc::vec![0x59, 0x01, 0xFF, 0x00, 0x00, 0x00],
-                0x02 | 0x0A | 0x0F => alloc::vec![0x59, sub, 0xFF],
-                _ => alloc::vec![0x59, sub],
-            },
-            0x1A => {
-                let mut v = alloc::vec![0x5A, sub];
-                v.extend_from_slice(b"UNIV-SW-1.0");
-                v
-            }
-            0x21 => alloc::vec![0x61, sub, 0x00, 0x00],
-            0x22 if payload.len() >= 3 => {
-                let did = u16::from_be_bytes([payload[1], payload[2]]);
-                let mut v = alloc::vec![0x62, payload[1], payload[2]];
-                match did {
-                    0xF190 => v.extend_from_slice(self.vin.as_bytes()),
-                    0xF180 => v.extend_from_slice(b"UNIV-BOOT-1.0"),
-                    0xF187 | 0xF188 | 0xF194 => v.extend_from_slice(b"UNIV-SW-1.0.0"),
-                    0xF18C => v.extend_from_slice(b"SN-UNIV-0001"),
-                    0xF191 => v.extend_from_slice(b"UNIV-HW-A1"),
-                    _ => v.extend_from_slice(&[0x00, 0x00]),
+        let idx = if let Some(i) = existing_idx {
+            i
+        } else {
+            let response_id = rx_filter_hint.unwrap_or_else(|| match request_id {
+                CanId::Standard(0x6F1) => {
+                    let ea = ext_addr.unwrap_or(0x12) as u16;
+                    CanId::Standard(0x600 | ea)
                 }
-                v
-            }
-            0x27 => {
-                if sub % 2 == 1 {
-                    alloc::vec![0x67, sub, 0x12, 0x34, 0x56, 0x78]
-                } else {
-                    alloc::vec![0x67, sub]
+                CanId::Standard(id) if id <= 0x7F7 => CanId::Standard(id + 8),
+                CanId::Standard(id) => CanId::Standard(id),
+                CanId::Extended(id) => {
+                    let pfx = id & 0xFFFF_0000;
+                    if (id & 0x00FF_0000) == 0x00DA_0000 {
+                        let ta = (id >> 8) & 0xFF;
+                        let sa = id & 0xFF;
+                        CanId::Extended(pfx | (sa << 8) | ta)
+                    } else if (id & 0xFFFF_FF00) == 0x17FC_0000 {
+                        CanId::Extended(0x17FE_0000 | (id & 0xFF))
+                    } else {
+                        CanId::Extended(id.saturating_add(8))
+                    }
                 }
-            }
-            0x2E if payload.len() >= 3 => alloc::vec![0x6E, payload[1], payload[2]],
-            0x31 if payload.len() >= 4 => alloc::vec![0x71, payload[1], payload[2], payload[3], 0x00],
-            0x3B => alloc::vec![0x7B, sub],
-            0x3E => alloc::vec![0x7E, sub & 0x7F],
-            0x85 => alloc::vec![0xC5, sub],
-            _ => alloc::vec![sid.wrapping_add(0x40)],
+            });
+            let short = match ext_addr {
+                Some(ea) => format!("UNIV_{:X}_{ea:02X}", request_id.raw()),
+                None => format!("UNIV_{:X}", request_id.raw()),
+            };
+            let mut cfg = EcuConfig::new(
+                &short,
+                &format!("Universal Virtual ECU ({short})"),
+                "universal",
+                self.default_link,
+                request_id,
+                response_id,
+            );
+            cfg.vin = Some(self.vin.clone());
+            let mut node = EcuNode::from_config(cfg);
+            node.ext_addr = ext_addr;
+            node.resp_ext_addr = match (request_id, ext_addr) {
+                (CanId::Standard(0x6F1), Some(_)) => Some(0xF1),
+                (_, ea) => ea,
+            };
+            node.universal_permissive = true;
+            node.protected_dids.clear();
+            self.ecus.push(node);
+            self.ecus.len() - 1
         };
-        let ecu_name = match ext_addr {
-            Some(ea) => format!("UNIV_{:X}_{ea:02X}", request_id.raw()),
-            None => format!("UNIV_{:X}", request_id.raw()),
-        };
+
+        let reply = self.ecus[idx].handle_payload(payload, allow_mutations);
+        let ecu_name = self.ecus[idx].cfg.short_name.clone();
+        let response_id = self.ecus[idx].cfg.response_id;
+        let resp_ext_addr = self.ecus[idx].resp_ext_addr.or(self.ecus[idx].ext_addr);
         self.seq += 1;
         let seq = self.seq;
         self.traces.push(TraceEntry {
             seq,
             request_id,
-            response_id: Some(response_id),
+            response_id: if reply.suppress_response {
+                None
+            } else {
+                Some(response_id)
+            },
             ecu_name: Some(ecu_name.clone()),
             request_bytes: payload.to_vec(),
-            response_bytes: resp_bytes.clone(),
+            response_bytes: reply.response_bytes.clone(),
             discrepancy: None,
         });
-        Some(RoutedResponse {
-            ecu_name,
-            response_id,
-            payload: resp_bytes,
-            resp_ext_addr,
-        })
+        if reply.suppress_response {
+            None
+        } else {
+            Some(RoutedResponse {
+                ecu_name,
+                response_id,
+                payload: reply.response_bytes,
+                resp_ext_addr,
+            })
+        }
     }
 
     /// Directly send a reassembled application payload (OBD-II or UDS) to a functional
