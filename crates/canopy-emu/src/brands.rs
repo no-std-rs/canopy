@@ -2217,7 +2217,31 @@ fn build_bmw() -> VehicleEmulator {
             vec![],
         ),
     ];
-    VehicleEmulator::new(Brand::Bmw, "BMW F30 328i", 2014, vin, hs, ecus)
+    let mut veh = VehicleEmulator::new(Brand::Bmw, "BMW F30 328i", 2014, vin, hs, ecus);
+    // Authentic BMW F/G-series ZGW/FEM Gateway Extended ISO-TP ECUs (`0x6F1:<ext>` -> `0x6<ext>:F1`)
+    for &(short, long, subsys, ext, rx_id) in &[
+        ("GW_DME", "BMW Gateway DME (0x6F1:12)", "powertrain", 0x12u8, 0x612u16),
+        ("GW_EGS", "BMW Gateway EGS (0x6F1:18)", "powertrain", 0x18u8, 0x618u16),
+        ("GW_DSC", "BMW Gateway DSC (0x6F1:29)", "chassis", 0x29u8, 0x629u16),
+        ("GW_FEM", "BMW Gateway FEM/BDC (0x6F1:40)", "body", 0x40u8, 0x640u16),
+        ("GW_KOMBI", "BMW Gateway KOMBI (0x6F1:60)", "body", 0x60u8, 0x660u16),
+        ("GW_IHKA", "BMW Gateway IHKA (0x6F1:78)", "hvac", 0x78u8, 0x678u16),
+    ] {
+        let mut node = crate::ecu::EcuNode::from_config(std_ecu(
+            short,
+            long,
+            subsys,
+            hs,
+            0x6F1,
+            rx_id,
+            vin,
+            vec![],
+        ));
+        node.ext_addr = Some(ext);
+        node.resp_ext_addr = Some(0xF1);
+        veh.ecus.push(node);
+    }
+    veh
 }
 
 fn build_mercedes(brand: Brand, model: &str, vin: &str) -> VehicleEmulator {

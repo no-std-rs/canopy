@@ -172,6 +172,7 @@ fn cmd_emu(args: &[String]) -> ExitCode {
     let mut doip_bind: Option<String> = None;
     let mut socketcan_if: Option<String> = None;
     let mut mode = EmulatorMode::OracleFullActions;
+    let mut universal = false;
     let mut once = false;
     let mut trace_path: Option<PathBuf> = None;
     let mut disc_path: Option<PathBuf> = None;
@@ -198,6 +199,10 @@ fn cmd_emu(args: &[String]) -> ExitCode {
             }
             "--oracle" => {
                 mode = EmulatorMode::OracleFullActions;
+                i += 1;
+            }
+            "--universal" => {
+                universal = true;
                 i += 1;
             }
             "--once" => {
@@ -230,7 +235,9 @@ fn cmd_emu(args: &[String]) -> ExitCode {
         }
     }
 
-    let vehicle = build_brand_vehicle(brand).with_mode(mode);
+    let vehicle = build_brand_vehicle(brand)
+        .with_mode(mode)
+        .with_universal_capture(universal);
     if let Some(addr) = doip_bind {
         let mut gw = VirtualDoipGateway::new(vehicle);
         return match serve_doip_tcp(&addr, &mut gw, once) {

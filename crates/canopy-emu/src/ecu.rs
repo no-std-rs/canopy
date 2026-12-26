@@ -109,6 +109,9 @@ pub struct EcuNode {
     pub toyota_a8: BTreeMap<u8, Vec<u8>>,
     /// Optional ISO 15765-2 Extended Addressing target byte (e.g. Toyota `0x750`: `Some(0x40)` Main Body, `Some(0xB5)` Smart Key).
     pub ext_addr: Option<u8>,
+    /// Optional asymmetric response extended address byte (e.g. BMW `0x6F1` gateway replies with `Some(0xF1)` on `0x6xx`).
+    /// When `None`, replies echo `ext_addr`.
+    pub resp_ext_addr: Option<u8>,
 }
 
 impl EcuNode {
@@ -212,6 +215,7 @@ impl EcuNode {
             kwp_vin_fallback: true,
             toyota_a8: BTreeMap::new(),
             ext_addr: None,
+            resp_ext_addr: None,
         }
     }
 

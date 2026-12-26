@@ -23,7 +23,17 @@ pub struct ElmExchangeRecord {
     pub unknown_command: bool,
 }
 
-/// Stateful `#![no_std]` ELM327 v1.5 / STN1110 virtual adapter wrapping a `VehicleEmulator`.
+/// Active physical bus channel selected on a multi-bus STN2120 / OBDLink MX+ / ELM327 adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanBusChannel {
+    HsCan,
+    MsCan,
+    SwCan,
+    CanFd,
+    LegacyKLine,
+}
+
+/// Stateful `#![no_std]` ELM327 v1.5 / STN1110 / STN2120 virtual adapter wrapping a `VehicleEmulator`.
 pub struct VirtualElm327 {
     pub vehicle: VehicleEmulator,
     pub echo: bool,
@@ -35,6 +45,12 @@ pub struct VirtualElm327 {
     pub tx_header: CanId,
     pub rx_filter: Option<CanId>,
     pub can_ext_addr: Option<u8>,
+    /// ELM327 `ATCP` 5-bit CAN priority byte prepended to 6-hex-digit 29-bit `ATSH` headers (default `0x18`).
+    pub can_priority: u8,
+    /// True when an ISO 15765 CAN-FD protocol (`STP71`..`STP74`) is active (up to 64-byte CAN-FD frames).
+    pub can_fd: bool,
+    /// Currently selected bus channel (HS-CAN, MS-CAN 125k, SW-CAN 33.3k, CAN-FD, or K-Line).
+    pub active_bus: CanBusChannel,
     pub protocol_code: u8,
     pub last_command: String,
     pub battery_volts_mv: u16,
@@ -66,6 +82,9 @@ impl VirtualElm327 {
             tx_header,
             rx_filter: None,
             can_ext_addr: None,
+            can_priority: 0x18,
+            can_fd: false,
+            active_bus: CanBusChannel::HsCan,
             protocol_code,
             last_command: String::new(),
             battery_volts_mv: 14_200,
@@ -97,6 +116,9 @@ impl VirtualElm327 {
         };
         self.rx_filter = None;
         self.can_ext_addr = None;
+        self.can_priority = 0x18;
+        self.can_fd = false;
+        self.active_bus = CanBusChannel::HsCan;
         self.protocol_code = if is_ext { 7 } else { 6 };
     }
 
@@ -135,7 +157,7 @@ impl VirtualElm327 {
         let body = if let Some(at) = compact.strip_prefix("AT") {
             self.handle_at(at, eol)
         } else if compact.starts_with("ST") || compact.starts_with("VT") {
-            self.handle_st(&compact)
+            self.handle_st(&compact, eol)
         } else {
             self.handle_hex_request(&compact, eol)
         };
@@ -327,12 +349,21 @@ impl VirtualElm327 {
             }
             _ if at.starts_with("SP") => {
                 let arg = &at[2..];
-                if arg == "0" || arg == "00" {
+                if arg == "0" || arg == "00" || arg == "DEF" {
                     let is_ext = self.vehicle.default_link.protocol == LinkProtocol::Iso15765Can29;
                     self.protocol_code = if is_ext { 7 } else { 6 };
+                    self.can_fd = false;
+                    self.active_bus = CanBusChannel::HsCan;
                     String::from("OK")
                 } else if let Ok(v) = u8::from_str_radix(arg, 16) {
                     self.protocol_code = v;
+                    self.can_fd = false;
+                    self.active_bus = match v {
+                        3..=5 => CanBusChannel::LegacyKLine,
+                        0xB => CanBusChannel::MsCan,
+                        0xC => CanBusChannel::SwCan,
+                        _ => CanBusChannel::HsCan,
+                    };
                     String::from("OK")
                 } else {
                     String::from("?")
@@ -347,6 +378,16 @@ impl VirtualElm327 {
                     String::from("?")
                 }
             }
+            _ if at.starts_with("CP") => {
+                let hex = &at[2..];
+                if hex.len() == 2
+                    && let Ok(prio) = u8::from_str_radix(hex, 16)
+                {
+                    self.can_priority = prio & 0x1F;
+                    return String::from("OK");
+                }
+                String::from("?")
+            }
             _ if at.starts_with("SH") => {
                 let hex = &at[2..];
                 if hex.len() == 3 {
@@ -356,7 +397,17 @@ impl VirtualElm327 {
                         self.tx_header = cid;
                         return String::from("OK");
                     }
-                } else if (hex.len() == 6 || hex.len() == 8)
+                } else if hex.len() == 6
+                    && let Ok(low24) = u32::from_str_radix(hex, 16)
+                {
+                    // Per ELM327 spec: 6-hex ATSH combines the 5-bit ATCP priority byte (default 0x18)
+                    // with the 24-bit header (e.g. ATCP18 + ATSHDA10F1 -> 0x18DA10F1, ATCP17 + ATSHFC0076 -> 0x17FC0076).
+                    let full = (((self.can_priority & 0x1F) as u32) << 24) | (low24 & 0x00FF_FFFF);
+                    if let Some(cid) = CanId::extended(full) {
+                        self.tx_header = cid;
+                        return String::from("OK");
+                    }
+                } else if hex.len() == 8
                     && let Ok(id) = u32::from_str_radix(hex, 16)
                     && let Some(cid) = CanId::extended(id)
                 {
@@ -417,11 +468,11 @@ impl VirtualElm327 {
         }
     }
 
-    fn handle_st(&mut self, cmd: &str) -> String {
+    fn handle_st(&mut self, cmd: &str, eol: &str) -> String {
         match cmd {
-            "STI" | "STIX" => String::from("STN1110 v5.6.5 (CANopy)"),
-            "STDI" => String::from("CANopy Virtual STN"),
-            "STSN" => String::from("111000000001"),
+            "STI" | "STIX" => String::from("STN2120 v5.6.5 (CANopy)"),
+            "STDI" => String::from("CANopy Virtual STN2120"),
+            "STSN" => String::from("212000000001"),
             "STCAF0" => {
                 self.can_ext_addr = None;
                 String::from("OK")
@@ -436,6 +487,95 @@ impl VirtualElm327 {
                 } else {
                     String::from("?")
                 }
+            }
+            _ if cmd.starts_with("STP") && cmd.len() == 5 && !cmd.starts_with("STPX") => {
+                // STN2120 multi-bus protocol selector:
+                // 31..36 = HS-CAN, 51..56 = MS-CAN (125k), 61..64 = SW-CAN (33.3k), 71..74 = ISO 15765 CAN-FD
+                match &cmd[3..] {
+                    "31" | "33" | "35" => {
+                        self.protocol_code = 6;
+                        self.can_fd = false;
+                        self.active_bus = CanBusChannel::HsCan;
+                        String::from("OK")
+                    }
+                    "32" | "34" | "36" => {
+                        self.protocol_code = 7;
+                        self.can_fd = false;
+                        self.active_bus = CanBusChannel::HsCan;
+                        String::from("OK")
+                    }
+                    "51" | "53" | "55" => {
+                        self.protocol_code = 0xB;
+                        self.can_fd = false;
+                        self.active_bus = CanBusChannel::MsCan;
+                        String::from("OK")
+                    }
+                    "52" | "54" | "56" => {
+                        self.protocol_code = 0xB;
+                        self.can_fd = false;
+                        self.active_bus = CanBusChannel::MsCan;
+                        String::from("OK")
+                    }
+                    "61" | "62" | "63" | "64" => {
+                        self.protocol_code = 0xC;
+                        self.can_fd = false;
+                        self.active_bus = CanBusChannel::SwCan;
+                        String::from("OK")
+                    }
+                    "71" | "73" => {
+                        self.protocol_code = 6;
+                        self.can_fd = true;
+                        self.active_bus = CanBusChannel::CanFd;
+                        String::from("OK")
+                    }
+                    "72" | "74" => {
+                        self.protocol_code = 7;
+                        self.can_fd = true;
+                        self.active_bus = CanBusChannel::CanFd;
+                        String::from("OK")
+                    }
+                    _ => String::from("OK"),
+                }
+            }
+            _ if cmd.starts_with("STPX") => {
+                // STN2120 segmented arbitrary-length TX/RX: `STPX H:<hdr>,D:<hex>[,R:<cnt>]`
+                let body = &cmd[4..];
+                let mut data_hex: Option<&str> = None;
+                let prev_header = self.tx_header;
+                let mut changed_header = false;
+                for part in body.split(',') {
+                    if let Some(h) = part.strip_prefix("H:") {
+                        if h.len() == 3
+                            && let Ok(id) = u16::from_str_radix(h, 16)
+                            && let Some(cid) = CanId::standard(id)
+                        {
+                            self.tx_header = cid;
+                            changed_header = true;
+                        } else if h.len() == 8
+                            && let Ok(id) = u32::from_str_radix(h, 16)
+                            && let Some(cid) = CanId::extended(id)
+                        {
+                            self.tx_header = cid;
+                            changed_header = true;
+                        }
+                    } else if let Some(d) = part.strip_prefix("D:") {
+                        data_hex = Some(d);
+                    }
+                }
+                let res = match data_hex {
+                    Some(d) if !d.is_empty() => {
+                        let prev_caf = self.auto_format;
+                        self.auto_format = true;
+                        let out = self.handle_hex_request(d, eol);
+                        self.auto_format = prev_caf;
+                        out
+                    }
+                    _ => String::from("?"),
+                };
+                if changed_header {
+                    self.tx_header = prev_header;
+                }
+                res
             }
             // Do not claim vLinker (`VTI`/`VT*`) unless vLinker's proprietary `vtswgp` framing is implemented.
             _ if cmd.starts_with("VT") => String::from("?"),
@@ -566,18 +706,38 @@ impl VirtualElm327 {
         };
 
         self.pending_cf_frames.clear();
-        let replies = if let Some(ea) = effective_ea {
+        let mut replies = if let Some(ea) = effective_ea {
             if let Some(ext_reply) = self
                 .vehicle
                 .exchange_extended_pdu(self.tx_header, ea, &req_bytes)
             {
                 alloc::vec![ext_reply]
+            } else if self.vehicle.universal_capture {
+                self.vehicle
+                    .exchange_universal_fallback(self.tx_header, self.rx_filter, Some(ea), &req_bytes)
+                    .into_iter()
+                    .collect()
             } else {
                 self.vehicle.exchange_pdu(self.tx_header, &req_bytes)
             }
         } else {
-            self.vehicle.exchange_pdu(self.tx_header, &req_bytes)
+            let r = self.vehicle.exchange_pdu(self.tx_header, &req_bytes);
+            if r.is_empty() && self.vehicle.universal_capture {
+                self.vehicle
+                    .exchange_universal_fallback(self.tx_header, self.rx_filter, None, &req_bytes)
+                    .into_iter()
+                    .collect()
+            } else {
+                r
+            }
         };
+        if replies.is_empty() && self.vehicle.universal_capture {
+            replies = self
+                .vehicle
+                .exchange_universal_fallback(self.tx_header, self.rx_filter, effective_ea, &req_bytes)
+                .into_iter()
+                .collect();
+        }
         let filtered: Vec<_> = replies
             .into_iter()
             .filter(|r| self.rx_filter.is_none_or(|f| f == r.response_id))
@@ -589,13 +749,14 @@ impl VirtualElm327 {
 
         let mut lines = Vec::new();
         for reply in filtered {
+            let reply_ea = reply.resp_ext_addr.or(effective_ea);
             if self.headers || !self.auto_format {
                 let mut frame_lines = Vec::new();
                 let id_str = match reply.response_id {
                     CanId::Standard(id) => format!("{id:03X}"),
                     CanId::Extended(id) => format!("{id:08X}"),
                 };
-                if let Some(ea) = effective_ea {
+                if let Some(ea) = reply_ea {
                     // ISO 15765-2 Extended Addressing (e.g. Toyota 0x750->0x758 with ATCEA40):
                     // Byte 0 of every CAN frame carries the target/source extended address `ea`.
                     let mut raw_frames: Vec<[u8; 8]> = Vec::new();
@@ -834,8 +995,8 @@ mod tests {
     #[test]
     fn carista_extended_addressing_and_toyota_a8_customize() {
         let mut toyota = VirtualElm327::new(build_brand_vehicle(Brand::Toyota));
-        // Adapter identification: STN1110 supported, vLinker VT* unsupported (`?`)
-        assert!(toyota.handle_line("STIX").contains("STN1110"));
+        // Adapter identification: STN2120 supported, vLinker VT* unsupported (`?`)
+        assert!(toyota.handle_line("STIX").contains("STN2120"));
         assert!(toyota.handle_line("VTI").contains('?'));
         // KWP fast init works on protocol 5, errors on CAN protocol 6
         assert!(toyota.handle_line("ATSP5").contains("OK"));
@@ -944,5 +1105,65 @@ mod tests {
         assert!(leaf.handle_line("ATCRA385").contains("OK"));
         assert!(leaf.handle_line("ATMA").contains("385000090919291FC00"));
         assert_eq!(leaf.vehicle.discrepancies.len(), 0);
+    }
+
+    #[test]
+    fn stn2120_multibus_29bit_atcp_stpx_bmw_gateway_and_universal_capture() {
+        // 1. BMW F30 ZGW Gateway asymmetric extended addressing (`0x6F1:12` -> `0x612:F1`)
+        let mut bmw = VirtualElm327::new(build_brand_vehicle(Brand::Bmw));
+        for cmd in [
+            "ATE0",
+            "ATL0",
+            "ATS0",
+            "ATH1",
+            "ATSP6",
+            "ATSH6F1",
+            "ATCRA612",
+            "STCAF1,12",
+        ] {
+            assert!(bmw.handle_line(cmd).contains("OK"), "failed {cmd}");
+        }
+        let dme_vin = bmw.handle_line("22F190");
+        assert!(
+            dme_vin.contains("612F1101462F190"),
+            "expected BMW asymmetric 0xF1 extended reply: {dme_vin}"
+        );
+        assert!(bmw.handle_line("STCAF0").contains("OK"));
+
+        // 2. STN2120 multi-bus protocol switching (MS-CAN, SW-CAN, CAN-FD, HS-CAN, ATSPDEF) + STPX
+        let mut jlr = VirtualElm327::new(build_brand_vehicle(Brand::Jlr).with_universal_capture(true));
+        assert!(jlr.handle_line("ATE0").contains("OK"));
+        assert!(jlr.handle_line("ATS0").contains("OK"));
+        assert!(jlr.handle_line("ATH1").contains("OK"));
+        assert!(jlr.handle_line("STP53").contains("OK"));
+        assert_eq!(jlr.active_bus, CanBusChannel::MsCan);
+        assert!(jlr.handle_line("STP61").contains("OK"));
+        assert_eq!(jlr.active_bus, CanBusChannel::SwCan);
+        assert!(jlr.handle_line("STP71").contains("OK"));
+        assert_eq!(jlr.active_bus, CanBusChannel::CanFd);
+        assert!(jlr.can_fd);
+        assert!(jlr.handle_line("ATSPDEF").contains("OK"));
+        assert_eq!(jlr.active_bus, CanBusChannel::HsCan);
+        assert!(!jlr.can_fd);
+
+        // STPX segmented TX/RX against LR4 BCM 0x726
+        let stpx = jlr.handle_line("STPX H:726,D:22F190");
+        assert!(stpx.contains("72E101462F190"), "bad STPX reply: {stpx}");
+
+        // 3. 29-bit CAN ATCP + 6-hex ATSH + universal omniscient capture (JLR 29-bit + VAG 29-bit + Volvo SPA)
+        assert!(jlr.handle_line("ATSP7").contains("OK"));
+        assert!(jlr.handle_line("ATCP18").contains("OK"));
+        assert!(jlr.handle_line("ATSHDA10F1").contains("OK"));
+        assert_eq!(jlr.tx_header, CanId::Extended(0x18DA10F1));
+        assert!(jlr.handle_line("ATCRA18DAF110").contains("OK"));
+        let lr29 = jlr.handle_line("1902AF");
+        assert!(lr29.contains("18DAF110035902FF"), "bad 29-bit JLR reply: {lr29}");
+
+        assert!(jlr.handle_line("ATCP17").contains("OK"));
+        assert!(jlr.handle_line("ATSHFC0076").contains("OK"));
+        assert_eq!(jlr.tx_header, CanId::Extended(0x17FC0076));
+        assert!(jlr.handle_line("ATCRA17FE0076").contains("OK"));
+        let vag29 = jlr.handle_line("22F190");
+        assert!(vag29.contains("17FE0076101462F190"), "bad 29-bit VAG reply: {vag29}");
     }
 }
