@@ -9,31 +9,26 @@ use alloc::{string::String, vec::Vec};
 #[cfg(feature = "std")]
 use canopy_proto::CanId;
 
+/// Returns true if an ELM327 response line indicates a bus/adapter error or no-data condition.
+fn is_elm_error_line(line: &str) -> bool {
+    line == "?"
+        || line.contains("NO DATA")
+        || line.contains("BUFFER FULL")
+        || line.contains("ERROR")
+        || line.contains("STOPPED")
+        || line.contains("UNABLE")
+}
+
 /// Parse an ELM327 response block (with `ATH0` headers off) into one or more raw OBD/UDS PDUs.
 pub fn parse_elm327_ath0_response(raw: &str) -> Vec<Vec<u8>> {
-    let normalized = raw.replace("\r\n", "\r");
-    let lines: Vec<&str> = normalized
-        .split('\r')
+    let lines: Vec<&str> = raw
+        .split(['\r', '\n'])
         .map(str::trim)
         .filter(|l| !l.is_empty() && *l != ">" && *l != "SEARCHING...")
         .collect();
 
-    if lines.is_empty() {
+    if lines.is_empty() || lines.iter().any(|l| is_elm_error_line(l)) {
         return Vec::new();
-    }
-    for line in &lines {
-        if line.contains("NO DATA")
-            || line.contains("BUFFER FULL")
-            || line.contains("CAN ERROR")
-            || line.contains("BUS ERROR")
-            || line.contains("DATA ERROR")
-            || line.contains("STOPPED")
-            || line.contains("ERROR")
-            || line.contains("UNABLE")
-            || *line == "?"
-        {
-            return Vec::new();
-        }
     }
 
     // Check for multi-frame ISO-TP format: "<len3>\r0: ...\r1: ..."
@@ -77,21 +72,17 @@ pub fn parse_elm327_ath0_response(raw: &str) -> Vec<Vec<u8>> {
 /// (starting at byte 0 = `ext_addr`, byte 1 = ISO-TP PCI).
 pub fn parse_elm327_ext_frames(raw: &str, rx_id: u16, ext_addr: u8) -> Vec<Vec<u8>> {
     let prefix = alloc::format!("{rx_id:03X}");
-    let normalized = raw.replace("\r\n", "\r");
     let mut frames = Vec::new();
-    for line in normalized.split('\r') {
-        let compact: String = line.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if compact.is_empty()
-            || compact == ">"
-            || compact.contains("NODATA")
-            || compact.contains("ERROR")
-            || compact.contains("UNABLE")
-            || compact == "?"
-        {
+    for line in raw.split(['\r', '\n']) {
+        let compact: String = line
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if compact.is_empty() || compact == ">" || compact == "?" || compact.contains("ERROR") {
             continue;
         }
-        let upper = compact.to_ascii_uppercase();
-        if let Some(rest) = upper.strip_prefix(&prefix)
+        if let Some(rest) = compact.strip_prefix(&prefix)
             && let Some(bytes) = decode_hex_loose(rest)
             && bytes.first() == Some(&ext_addr)
             && bytes.len() >= 2
@@ -203,6 +194,18 @@ const fn nibble(b: u8) -> Option<u8> {
     }
 }
 
+#[cfg(feature = "std")]
+fn format_can_frame_hex(frame: &[u8; 8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut buf = [0u8; 16];
+    for (i, &b) in frame.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+    // SAFETY: `buf` contains only ASCII hex digits.
+    String::from_utf8(buf.to_vec()).unwrap_or_default()
+}
+
 /// Generic host ELM327 client over any blocking `Read + Write` transport (TCP, USB serial, Bluetooth RFCOMM).
 #[cfg(feature = "std")]
 pub struct Elm327StreamBus<S> {
@@ -223,6 +226,7 @@ pub type SerialElm327Bus = Elm327StreamBus<std::fs::File>;
 impl TcpElm327Bus {
     pub fn connect(addr: &str) -> Result<Self, String> {
         let stream = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?;
+        let _ = stream.set_nodelay(true);
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(8)))
             .map_err(|e| e.to_string())?;
@@ -232,14 +236,15 @@ impl TcpElm327Bus {
 
 #[cfg(feature = "std")]
 impl SerialElm327Bus {
-    /// Open a POSIX serial/TTY/RFCOMM ELM327 adapter (e.g. `/dev/ttyUSB0` or `/dev/rfcomm0`)
+    /// Open a POSIX serial/TTY/RFCOMM ELM327 adapter (e.g. `/dev/ttyUSB0`, `/dev/rfcomm0`, `/dev/cu.*`)
     /// in raw non-echo mode at `baud` (e.g. `115200` for OBDLink EX / vLinker, `38400` for ELM327).
     pub fn open(path: &str, baud: u32) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            let flag = if cfg!(target_os = "macos") { "-f" } else { "-F" };
             let _ = std::process::Command::new("stty")
                 .args([
-                    "-F",
+                    flag,
                     path,
                     &baud.to_string(),
                     "raw",
@@ -253,7 +258,7 @@ impl SerialElm327Bus {
                 ])
                 .status();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = baud;
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -379,6 +384,38 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
     /// `ext_addr = 0x40` Main Body / `0xB5` Smart Key) using manual `ATAL` + `ATCAF0` + `ATCFC0`
     /// framing so ELM327 v1.5 adapters (where `ATCEA` silently fails) work reliably.
     ///
+    fn restore_normal_isotp(&mut self) {
+        let _ = self.send_raw("ATH0");
+        let _ = self.send_raw("ATCAF1");
+        let _ = self.send_raw("ATCFC1");
+    }
+
+    fn receive_ext_isotp_reply(
+        &mut self,
+        rx: u16,
+        ext_addr: u8,
+        raw_rx: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let frames = parse_elm327_ext_frames(raw_rx, rx, ext_addr);
+        let Some(first) = select_ext_isotp_reply(&frames) else {
+            return Ok(None);
+        };
+        let Some((mut data, total)) = decode_ext_isotp_first_or_single(first) else {
+            return Ok(None);
+        };
+        if data.len() < total {
+            let fc = format!("{ext_addr:02X}30000000000000");
+            let raw2 = self.send_raw(&fc)?;
+            for cf in parse_elm327_ext_frames(&raw2, rx, ext_addr) {
+                if cf.len() >= 2 && (cf[1] & 0xF0) == 0x20 {
+                    data.extend_from_slice(&cf[2..]);
+                }
+            }
+        }
+        data.truncate(total);
+        Ok(Some(data))
+    }
+
     /// Supports both single-frame (`<= 6` bytes) and multi-frame (`> 6` bytes, e.g. Smart Key
     /// 6-byte `3B 11` writes) TX, multi-frame RX with Flow Control, and skipping `NRC 0x78`
     /// (`ResponsePending`) frames emitted during EEPROM writes.
@@ -395,37 +432,25 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
                 payload.len()
             ));
         }
-        self.send_raw("ATH1")?;
-        self.send_raw("ATCAF0")?;
-        self.send_raw("ATCFC0")?;
-        self.send_raw("ATST96")?;
+        for cmd in ["ATH1", "ATCAF0", "ATCFC0", "ATST96"] {
+            self.send_raw(cmd)?;
+        }
         self.send_raw(&format!("ATSH{tx:03X}"))?;
         self.send_raw(&format!("ATCRA{rx:03X}"))?;
         self.current_header = None;
         self.current_rx_filter = None;
 
         let tx_frames = encode_ext_isotp_tx_frames(ext_addr, payload);
-        let fmt_frame = |f: &[u8; 8]| -> String {
-            let mut hex = String::with_capacity(16);
-            for b in f {
-                hex.push_str(&format!("{b:02X}"));
-            }
-            hex
-        };
-
         let raw_rx = if tx_frames.len() == 1 {
-            self.send_raw(&fmt_frame(&tx_frames[0]))?
+            self.send_raw(&format_can_frame_hex(&tx_frames[0]))?
         } else {
-            // Send First Frame and verify ECU replies with Flow Control (`[ext, 0x30, ...]`)
-            let ff_raw = self.send_raw(&fmt_frame(&tx_frames[0]))?;
+            let ff_raw = self.send_raw(&format_can_frame_hex(&tx_frames[0]))?;
             let fc_frames = parse_elm327_ext_frames(&ff_raw, rx, ext_addr);
             let got_fc = fc_frames
                 .iter()
                 .any(|f| f.len() >= 2 && (f[1] & 0xF0) == 0x30);
             if !got_fc {
-                let _ = self.send_raw("ATH0");
-                let _ = self.send_raw("ATCAF1");
-                let _ = self.send_raw("ATCFC1");
+                self.restore_normal_isotp();
                 return Ok(select_ext_isotp_reply(&fc_frames)
                     .and_then(decode_ext_isotp_first_or_single)
                     .map(|(mut d, t)| {
@@ -435,34 +460,13 @@ impl<S: std::io::Read + std::io::Write> Elm327StreamBus<S> {
             }
             let mut last_raw = String::new();
             for cf in &tx_frames[1..] {
-                last_raw = self.send_raw(&fmt_frame(cf))?;
+                last_raw = self.send_raw(&format_can_frame_hex(cf))?;
             }
             last_raw
         };
 
-        let frames = parse_elm327_ext_frames(&raw_rx, rx, ext_addr);
-        let result = if let Some(first) = select_ext_isotp_reply(&frames)
-            && let Some((mut data, total)) = decode_ext_isotp_first_or_single(first)
-        {
-            if data.len() < total {
-                let fc = format!("{ext_addr:02X}30000000000000");
-                let raw2 = self.send_raw(&fc)?;
-                for cf in parse_elm327_ext_frames(&raw2, rx, ext_addr) {
-                    if cf.len() >= 2 && (cf[1] & 0xF0) == 0x20 {
-                        data.extend_from_slice(&cf[2..]);
-                    }
-                }
-            }
-            data.truncate(total);
-            Some(data)
-        } else {
-            None
-        };
-
-        // Restore standard normal-addressing ISO-TP framing
-        let _ = self.send_raw("ATH0");
-        let _ = self.send_raw("ATCAF1");
-        let _ = self.send_raw("ATCFC1");
+        let result = self.receive_ext_isotp_reply(rx, ext_addr, &raw_rx)?;
+        self.restore_normal_isotp();
         Ok(result)
     }
 

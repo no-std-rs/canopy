@@ -171,26 +171,26 @@ impl VehicleEmulator {
         false
     }
 
-    /// Route an ISO 15765-2 Extended Addressing PDU (e.g. Toyota `0x750` + `ext_addr = 0x40` / `0xB5`).
-    pub fn exchange_extended_pdu(
+    fn dispatch_single_ecu(
         &mut self,
+        idx: usize,
         request_id: CanId,
-        ext_addr: u8,
         payload: &[u8],
+        record_discrepancy: bool,
     ) -> Option<RoutedResponse> {
         let allow_mutations = self.mode == EmulatorMode::OracleFullActions;
-        let idx = self
-            .ecus
-            .iter()
-            .position(|e| e.cfg.request_id == request_id && e.ext_addr == Some(ext_addr))?;
         let reply = self.ecus[idx].handle_payload(payload, allow_mutations);
         self.seq += 1;
         let seq = self.seq;
         let ecu_name = self.ecus[idx].cfg.short_name.clone();
         let response_id = self.ecus[idx].cfg.response_id;
         let resp_ext_addr = self.ecus[idx].resp_ext_addr.or(self.ecus[idx].ext_addr);
-        let disc_kind = reply.discrepancy.as_ref().map(|(k, _)| *k);
-        if let Some((kind, detail)) = reply.discrepancy {
+        let disc_kind = if record_discrepancy {
+            reply.discrepancy.as_ref().map(|(k, _)| *k)
+        } else {
+            None
+        };
+        if record_discrepancy && let Some((kind, detail)) = reply.discrepancy {
             self.discrepancies.push(DiscrepancyRecord {
                 seq,
                 kind,
@@ -205,26 +205,32 @@ impl VehicleEmulator {
         self.traces.push(TraceEntry {
             seq,
             request_id,
-            response_id: if reply.suppress_response {
-                None
-            } else {
-                Some(response_id)
-            },
+            response_id: (!reply.suppress_response).then_some(response_id),
             ecu_name: Some(ecu_name.clone()),
             request_bytes: payload.to_vec(),
             response_bytes: reply.response_bytes.clone(),
             discrepancy: disc_kind,
         });
-        if reply.suppress_response {
-            None
-        } else {
-            Some(RoutedResponse {
-                ecu_name,
-                response_id,
-                payload: reply.response_bytes,
-                resp_ext_addr,
-            })
-        }
+        (!reply.suppress_response).then_some(RoutedResponse {
+            ecu_name,
+            response_id,
+            payload: reply.response_bytes,
+            resp_ext_addr,
+        })
+    }
+
+    /// Route an ISO 15765-2 Extended Addressing PDU (e.g. Toyota `0x750` + `ext_addr = 0x40` / `0xB5`).
+    pub fn exchange_extended_pdu(
+        &mut self,
+        request_id: CanId,
+        ext_addr: u8,
+        payload: &[u8],
+    ) -> Option<RoutedResponse> {
+        let idx = self
+            .ecus
+            .iter()
+            .position(|e| e.cfg.request_id == request_id && e.ext_addr == Some(ext_addr))?;
+        self.dispatch_single_ecu(idx, request_id, payload, true)
     }
 
     /// Dynamically materialize a real stateful `EcuNode` on first contact for an unrouted
@@ -240,89 +246,145 @@ impl VehicleEmulator {
         if !self.universal_capture || payload.is_empty() {
             return None;
         }
-        let allow_mutations = self.mode == EmulatorMode::OracleFullActions;
-        let existing_idx = self.ecus.iter().position(|e| {
-            e.cfg.request_id == request_id
-                && e.ext_addr == ext_addr
-                && rx_filter_hint.is_none_or(|rx| e.cfg.response_id == rx)
-        });
-        let idx = if let Some(i) = existing_idx {
-            i
-        } else {
-            let response_id = rx_filter_hint.unwrap_or_else(|| match request_id {
-                CanId::Standard(0x6F1) => {
-                    let ea = ext_addr.unwrap_or(0x12) as u16;
-                    CanId::Standard(0x600 | ea)
-                }
-                CanId::Standard(id) if id <= 0x7F7 => CanId::Standard(id + 8),
-                CanId::Standard(id) => CanId::Standard(id),
-                CanId::Extended(id) => {
-                    let pfx = id & 0xFFFF_0000;
-                    if (id & 0x00FF_0000) == 0x00DA_0000 {
-                        let ta = (id >> 8) & 0xFF;
-                        let sa = id & 0xFF;
-                        CanId::Extended(pfx | (sa << 8) | ta)
-                    } else if (id & 0xFFFF_FF00) == 0x17FC_0000 {
-                        CanId::Extended(0x17FE_0000 | (id & 0xFF))
-                    } else {
-                        CanId::Extended(id.saturating_add(8))
-                    }
-                }
-            });
-            let short = match ext_addr {
-                Some(ea) => format!("UNIV_{:X}_{ea:02X}", request_id.raw()),
-                None => format!("UNIV_{:X}", request_id.raw()),
-            };
-            let mut cfg = EcuConfig::new(
-                &short,
-                &format!("Universal Virtual ECU ({short})"),
-                "universal",
-                self.default_link,
-                request_id,
-                response_id,
-            );
-            cfg.vin = Some(self.vin.clone());
-            let mut node = EcuNode::from_config(cfg);
-            node.ext_addr = ext_addr;
-            node.resp_ext_addr = match (request_id, ext_addr) {
-                (CanId::Standard(0x6F1), Some(_)) => Some(0xF1),
-                (_, ea) => ea,
-            };
-            node.universal_permissive = true;
-            node.protected_dids.clear();
-            self.ecus.push(node);
-            self.ecus.len() - 1
-        };
+        let idx = self
+            .ecus
+            .iter()
+            .position(|e| {
+                e.cfg.request_id == request_id
+                    && e.ext_addr == ext_addr
+                    && rx_filter_hint.is_none_or(|rx| e.cfg.response_id == rx)
+            })
+            .unwrap_or_else(|| self.materialize_universal_ecu(request_id, rx_filter_hint, ext_addr));
+        self.dispatch_single_ecu(idx, request_id, payload, false)
+    }
 
-        let reply = self.ecus[idx].handle_payload(payload, allow_mutations);
-        let ecu_name = self.ecus[idx].cfg.short_name.clone();
-        let response_id = self.ecus[idx].cfg.response_id;
-        let resp_ext_addr = self.ecus[idx].resp_ext_addr.or(self.ecus[idx].ext_addr);
+    fn materialize_universal_ecu(
+        &mut self,
+        request_id: CanId,
+        rx_filter_hint: Option<CanId>,
+        ext_addr: Option<u8>,
+    ) -> usize {
+        let response_id =
+            rx_filter_hint.unwrap_or_else(|| derive_universal_response_id(request_id, ext_addr));
+        let short = match ext_addr {
+            Some(ea) => format!("UNIV_{:X}_{ea:02X}", request_id.raw()),
+            None => format!("UNIV_{:X}", request_id.raw()),
+        };
+        let mut cfg = EcuConfig::new(
+            &short,
+            &format!("Universal Virtual ECU ({short})"),
+            "universal",
+            self.default_link,
+            request_id,
+            response_id,
+        );
+        cfg.vin = Some(self.vin.clone());
+        let mut node = EcuNode::from_config(cfg);
+        node.ext_addr = ext_addr;
+        node.resp_ext_addr = match (request_id, ext_addr) {
+            (CanId::Standard(0x6F1), Some(_)) => Some(0xF1),
+            (_, ea) => ea,
+        };
+        node.universal_permissive = true;
+        node.protected_dids.clear();
+        self.ecus.push(node);
+        self.ecus.len() - 1
+    }
+
+    fn record_unrouted(&mut self, request_id: CanId, payload: &[u8]) {
         self.seq += 1;
         let seq = self.seq;
+        self.discrepancies.push(DiscrepancyRecord {
+            seq,
+            kind: DiscrepancyKind::UnroutedAddress,
+            request_id,
+            ecu_name: None,
+            service_id: payload.first().copied(),
+            detail: format!("no ECU bound to CAN ID 0x{:X}", request_id.raw()),
+            request_bytes: payload.to_vec(),
+            response_bytes: Vec::new(),
+        });
         self.traces.push(TraceEntry {
             seq,
             request_id,
-            response_id: if reply.suppress_response {
-                None
-            } else {
-                Some(response_id)
-            },
-            ecu_name: Some(ecu_name.clone()),
+            response_id: None,
+            ecu_name: None,
             request_bytes: payload.to_vec(),
-            response_bytes: reply.response_bytes.clone(),
-            discrepancy: None,
+            response_bytes: Vec::new(),
+            discrepancy: Some(DiscrepancyKind::UnroutedAddress),
         });
-        if reply.suppress_response {
-            None
-        } else {
-            Some(RoutedResponse {
-                ecu_name,
-                response_id,
-                payload: reply.response_bytes,
-                resp_ext_addr,
-            })
+    }
+
+    fn dispatch_routed_ecu(
+        &mut self,
+        idx: usize,
+        request_id: CanId,
+        payload: &[u8],
+        is_functional: bool,
+        allow_mutations: bool,
+        deferred_functional_discs: &mut Vec<DiscrepancyRecord>,
+    ) -> Option<RoutedResponse> {
+        self.seq += 1;
+        let seq = self.seq;
+        let ecu_name = self.ecus[idx].cfg.short_name.clone();
+        let resp_id = self.ecus[idx].cfg.response_id;
+        let reply = self.ecus[idx].handle_payload(payload, allow_mutations);
+
+        // On functional OBD broadcast, suppress 0x7F NRC 0x11/0x12/0x31 per ISO 15765-4
+        let suppress_functional_nrc = is_functional
+            && reply.response_bytes.len() == 3
+            && reply.response_bytes[0] == 0x7F
+            && matches!(reply.response_bytes[2], 0x11 | 0x12 | 0x31);
+
+        let disc_kind = reply.discrepancy.as_ref().map(|(k, _)| *k);
+        if let Some((kind, detail)) = reply.discrepancy {
+            let rec = DiscrepancyRecord {
+                seq,
+                kind,
+                request_id,
+                ecu_name: Some(ecu_name.clone()),
+                service_id: payload.first().copied(),
+                detail,
+                request_bytes: payload.to_vec(),
+                response_bytes: reply.response_bytes.clone(),
+            };
+            let defer_functional = is_functional
+                && matches!(
+                    kind,
+                    DiscrepancyKind::UnsupportedPid | DiscrepancyKind::UnsupportedDid
+                )
+                && (suppress_functional_nrc
+                    || (payload.first() == Some(&0x01)
+                        && kind == DiscrepancyKind::UnsupportedPid));
+            if defer_functional {
+                deferred_functional_discs.push(rec);
+            } else {
+                self.discrepancies.push(rec);
+            }
         }
+
+        let (routed, sent_bytes) = if reply.suppress_response || suppress_functional_nrc {
+            (None, Vec::new())
+        } else {
+            let r = RoutedResponse {
+                ecu_name: ecu_name.clone(),
+                response_id: resp_id,
+                payload: reply.response_bytes.clone(),
+                resp_ext_addr: None,
+            };
+            (Some(r), reply.response_bytes)
+        };
+
+        self.traces.push(TraceEntry {
+            seq,
+            request_id,
+            response_id: (!sent_bytes.is_empty()).then_some(resp_id),
+            ecu_name: Some(ecu_name),
+            request_bytes: payload.to_vec(),
+            response_bytes: sent_bytes,
+            discrepancy: (!suppress_functional_nrc).then_some(disc_kind).flatten(),
+        });
+        routed
     }
 
     /// Directly send a reassembled application payload (OBD-II or UDS) to a functional
@@ -332,116 +394,35 @@ impl VehicleEmulator {
         let is_functional =
             request_id == CanId::OBD_FUNCTIONAL_11 || request_id == CanId::OBD_FUNCTIONAL_29;
 
-        let mut matched_indices = Vec::new();
-        for (idx, ecu) in self.ecus.iter().enumerate() {
+        let mut responses = Vec::new();
+        let mut deferred_functional_discs = Vec::new();
+        let mut matched_any = false;
+        for idx in 0..self.ecus.len() {
+            let ecu = &self.ecus[idx];
             if ecu.ext_addr.is_some() {
                 continue;
             }
             if ecu.cfg.request_id == request_id
                 || (is_functional && ecu.cfg.responds_to_obd_functional)
             {
-                matched_indices.push(idx);
-            }
-        }
-
-        if matched_indices.is_empty() {
-            self.seq += 1;
-            let seq = self.seq;
-            self.discrepancies.push(DiscrepancyRecord {
-                seq,
-                kind: DiscrepancyKind::UnroutedAddress,
-                request_id,
-                ecu_name: None,
-                service_id: payload.first().copied(),
-                detail: format!("no ECU bound to CAN ID 0x{:X}", request_id.raw()),
-                request_bytes: payload.to_vec(),
-                response_bytes: Vec::new(),
-            });
-            self.traces.push(TraceEntry {
-                seq,
-                request_id,
-                response_id: None,
-                ecu_name: None,
-                request_bytes: payload.to_vec(),
-                response_bytes: Vec::new(),
-                discrepancy: Some(DiscrepancyKind::UnroutedAddress),
-            });
-            return Vec::new();
-        }
-
-        let mut responses = Vec::new();
-        let mut deferred_functional_discs: Vec<DiscrepancyRecord> = Vec::new();
-        for idx in matched_indices {
-            self.seq += 1;
-            let seq = self.seq;
-            let ecu_name = self.ecus[idx].cfg.short_name.clone();
-            let resp_id = self.ecus[idx].cfg.response_id;
-            let reply = self.ecus[idx].handle_payload(payload, allow_mutations);
-
-            // On functional OBD broadcast, suppress 0x7F NRC 0x11/0x12/0x31 per ISO 15765-4
-            let suppress_functional_nrc = is_functional
-                && reply.response_bytes.len() == 3
-                && reply.response_bytes[0] == 0x7F
-                && matches!(reply.response_bytes[2], 0x11 | 0x12 | 0x31);
-
-            let disc_kind = reply.discrepancy.as_ref().map(|(k, _)| *k);
-            if let Some((kind, detail)) = reply.discrepancy {
-                let rec = DiscrepancyRecord {
-                    seq,
-                    kind,
+                matched_any = true;
+                if let Some(resp) = self.dispatch_routed_ecu(
+                    idx,
                     request_id,
-                    ecu_name: Some(ecu_name.clone()),
-                    service_id: payload.first().copied(),
-                    detail,
-                    request_bytes: payload.to_vec(),
-                    response_bytes: reply.response_bytes.clone(),
-                };
-                let defer_functional = is_functional
-                    && matches!(
-                        kind,
-                        DiscrepancyKind::UnsupportedPid | DiscrepancyKind::UnsupportedDid
-                    )
-                    && (suppress_functional_nrc
-                        || (payload.first() == Some(&0x01)
-                            && kind == DiscrepancyKind::UnsupportedPid));
-                if defer_functional {
-                    deferred_functional_discs.push(rec);
-                } else {
-                    self.discrepancies.push(rec);
+                    payload,
+                    is_functional,
+                    allow_mutations,
+                    &mut deferred_functional_discs,
+                ) {
+                    responses.push(resp);
                 }
             }
-
-            let sent_bytes = if reply.suppress_response || suppress_functional_nrc {
-                Vec::new()
-            } else {
-                responses.push(RoutedResponse {
-                    ecu_name: ecu_name.clone(),
-                    response_id: resp_id,
-                    payload: reply.response_bytes.clone(),
-                    resp_ext_addr: None,
-                });
-                reply.response_bytes
-            };
-
-            self.traces.push(TraceEntry {
-                seq,
-                request_id,
-                response_id: if sent_bytes.is_empty() {
-                    None
-                } else {
-                    Some(resp_id)
-                },
-                ecu_name: Some(ecu_name),
-                request_bytes: payload.to_vec(),
-                response_bytes: sent_bytes,
-                discrepancy: if suppress_functional_nrc {
-                    None
-                } else {
-                    disc_kind
-                },
-            });
         }
-        // If NO ECU answered a functional broadcast, surface the deferred unsupported PID/DID discrepancies.
+
+        if !matched_any {
+            self.record_unrouted(request_id, payload);
+            return Vec::new();
+        }
         if responses.is_empty() {
             self.discrepancies.extend(deferred_functional_discs);
         }
@@ -490,5 +471,22 @@ impl VehicleEmulator {
                 Vec::new()
             }
         }
+    }
+}
+
+fn derive_universal_response_id(request_id: CanId, ext_addr: Option<u8>) -> CanId {
+    match request_id {
+        CanId::Standard(0x6F1) => CanId::Standard(0x600 | (ext_addr.unwrap_or(0x12) as u16)),
+        CanId::Standard(id) if id <= 0x7F7 => CanId::Standard(id + 8),
+        CanId::Standard(id) => CanId::Standard(id),
+        CanId::Extended(id) if (id & 0x00FF_0000) == 0x00DA_0000 => {
+            let ta = (id >> 8) & 0xFF;
+            let sa = id & 0xFF;
+            CanId::Extended((id & 0xFFFF_0000) | (sa << 8) | ta)
+        }
+        CanId::Extended(id) if (id & 0xFFFF_FF00) == 0x17FC_0000 => {
+            CanId::Extended(0x17FE_0000 | (id & 0xFF))
+        }
+        CanId::Extended(id) => CanId::Extended(id.saturating_add(8)),
     }
 }

@@ -512,22 +512,27 @@ impl EcuNode {
         )
     }
 
-    /// `0x34` RequestDownload (ISO 14229-1 sandboxed flash simulation).
-    pub(crate) fn handle_uds_request_download(&mut self, req: &[u8]) -> EcuReply {
+    /// `0x34` RequestDownload / `0x35` RequestUpload (ISO 14229-1 sandboxed flash simulation).
+    pub(crate) fn handle_uds_transfer_request(&mut self, req: &[u8], is_upload: bool) -> EcuReply {
+        let (sid, pos_sid, label) = if is_upload {
+            (0x35, 0x75, "RequestUpload")
+        } else {
+            (0x34, 0x74, "RequestDownload")
+        };
         if req.len() < 5 {
             return Self::nrc(
-                0x34,
+                sid,
                 NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
                 DiscrepancyKind::MalformedRequest,
-                "UDS 0x34 malformed",
+                &format!("UDS 0x{sid:02X} malformed"),
             );
         }
         if !self.security_unlocked {
             return Self::nrc(
-                0x34,
+                sid,
                 NegativeResponseCode::SecurityAccessDenied,
                 DiscrepancyKind::MutatingServiceObserved,
-                "UDS 0x34 denied: SecurityAccess required",
+                &format!("UDS 0x{sid:02X} denied: SecurityAccess required"),
             );
         }
         let alfid = req[2];
@@ -535,66 +540,29 @@ impl EcuNode {
         let slen = ((alfid >> 4) & 0x0F) as usize;
         if alen == 0 || slen == 0 || req.len() < 3 + alen + slen {
             return Self::nrc(
-                0x34,
+                sid,
                 NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
                 DiscrepancyKind::MalformedRequest,
-                "UDS 0x34 invalid ALFID",
+                &format!("UDS 0x{sid:02X} invalid ALFID"),
             );
         }
-        let size = Self::parse_be_uint(&req[3 + alen..3 + alen + slen]) as usize;
+        let req_size = Self::parse_be_uint(&req[3 + alen..3 + alen + slen]) as usize;
         self.transfer_active = true;
-        self.transfer_is_upload = false;
-        self.transfer_expected = size;
+        self.transfer_is_upload = is_upload;
         self.transfer_seq = 1;
-        self.transfer_buf.clear();
+        if is_upload {
+            self.transfer_expected = req_size.min(self.memory.len());
+            self.transfer_buf = self.memory[..self.transfer_expected].to_vec();
+        } else {
+            self.transfer_expected = req_size;
+            self.transfer_buf.clear();
+        }
         // lengthFormatIdentifier = 0x20 (2-byte maxNumberOfBlockLength = 0x0102 = 258 bytes)
         self.mut_reply(
-            vec![0x74, 0x20, 0x01, 0x02],
-            false,
-            format!("UDS 0x34 RequestDownload(size={size}) started in sandbox"),
-        )
-    }
-
-    /// `0x35` RequestUpload (ISO 14229-1 sandboxed flash readback simulation).
-    pub(crate) fn handle_uds_request_upload(&mut self, req: &[u8]) -> EcuReply {
-        if req.len() < 5 {
-            return Self::nrc(
-                0x35,
-                NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
-                DiscrepancyKind::MalformedRequest,
-                "UDS 0x35 malformed",
-            );
-        }
-        if !self.security_unlocked {
-            return Self::nrc(
-                0x35,
-                NegativeResponseCode::SecurityAccessDenied,
-                DiscrepancyKind::MutatingServiceObserved,
-                "UDS 0x35 denied: SecurityAccess required",
-            );
-        }
-        let alfid = req[2];
-        let alen = (alfid & 0x0F) as usize;
-        let slen = ((alfid >> 4) & 0x0F) as usize;
-        if alen == 0 || slen == 0 || req.len() < 3 + alen + slen {
-            return Self::nrc(
-                0x35,
-                NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
-                DiscrepancyKind::MalformedRequest,
-                "UDS 0x35 invalid ALFID",
-            );
-        }
-        let size = Self::parse_be_uint(&req[3 + alen..3 + alen + slen]) as usize;
-        self.transfer_active = true;
-        self.transfer_is_upload = true;
-        self.transfer_expected = size.min(self.memory.len());
-        self.transfer_seq = 1;
-        self.transfer_buf = self.memory[..self.transfer_expected].to_vec();
-        self.mut_reply(
-            vec![0x75, 0x20, 0x01, 0x02],
+            vec![pos_sid, 0x20, 0x01, 0x02],
             false,
             format!(
-                "UDS 0x35 RequestUpload(size={}) started in sandbox",
+                "UDS 0x{sid:02X} {label}(size={}) started in sandbox",
                 self.transfer_expected
             ),
         )

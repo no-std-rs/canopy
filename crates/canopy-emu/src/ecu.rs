@@ -124,36 +124,29 @@ impl EcuNode {
             dids.entry(did::VIN)
                 .or_insert_with(|| vin.as_bytes().to_vec());
         }
-        dids.entry(did::DIAGNOSTIC_ID_INFO)
-            .or_insert_with(|| vec![0x01, 0x00]);
-        dids.entry(did::ECU_CORE_ASSEMBLY)
-            .or_insert_with(|| cfg.part_number.as_bytes().to_vec());
-        dids.entry(did::ECU_DELIVERY_ASSEMBLY)
-            .or_insert_with(|| cfg.part_number.as_bytes().to_vec());
-        dids.entry(did::SPARE_PART_NUMBER)
-            .or_insert_with(|| cfg.part_number.as_bytes().to_vec());
-        dids.entry(did::ECU_SOFTWARE_NUMBER)
-            .or_insert_with(|| cfg.sw_version.as_bytes().to_vec());
-        dids.entry(did::ECU_SOFTWARE_VERSION)
-            .or_insert_with(|| cfg.sw_version.as_bytes().to_vec());
+        let default_dids: &[(u16, &[u8])] = &[
+            (did::DIAGNOSTIC_ID_INFO, &[0x01, 0x00]),
+            (did::ECU_CORE_ASSEMBLY, cfg.part_number.as_bytes()),
+            (did::ECU_DELIVERY_ASSEMBLY, cfg.part_number.as_bytes()),
+            (did::SPARE_PART_NUMBER, cfg.part_number.as_bytes()),
+            (did::ECU_SOFTWARE_NUMBER, cfg.sw_version.as_bytes()),
+            (did::ECU_SOFTWARE_VERSION, cfg.sw_version.as_bytes()),
+            (did::ECU_HARDWARE_NUMBER, cfg.hw_version.as_bytes()),
+            (did::SUPPLIER_HW_NUMBER, cfg.hw_version.as_bytes()),
+            (did::SUPPLIER_SW_NUMBER, cfg.sw_version.as_bytes()),
+            (did::SUPPLIER_SW_VERSION, cfg.sw_version.as_bytes()),
+            (did::SYSTEM_NAME_OR_ENGINE_TYPE, cfg.long_name.as_bytes()),
+            (did::ACTIVE_DIAGNOSTIC_SESSION, &[EcuSession::Default as u8]),
+        ];
+        for &(id, val) in default_dids {
+            dids.entry(id).or_insert_with(|| val.to_vec());
+        }
         dids.entry(did::ECU_SERIAL_NUMBER)
             .or_insert_with(|| format!("SN-{}-0001", cfg.short_name).into_bytes());
-        dids.entry(did::ECU_HARDWARE_NUMBER)
-            .or_insert_with(|| cfg.hw_version.as_bytes().to_vec());
-        dids.entry(did::SUPPLIER_HW_NUMBER)
-            .or_insert_with(|| cfg.hw_version.as_bytes().to_vec());
-        dids.entry(did::SUPPLIER_SW_NUMBER)
-            .or_insert_with(|| cfg.sw_version.as_bytes().to_vec());
-        dids.entry(did::SUPPLIER_SW_VERSION)
-            .or_insert_with(|| cfg.sw_version.as_bytes().to_vec());
-        dids.entry(did::SYSTEM_NAME_OR_ENGINE_TYPE)
-            .or_insert_with(|| cfg.long_name.as_bytes().to_vec());
         dids.entry(did::BOOT_SOFTWARE_ID)
             .or_insert_with(|| format!("{}-BOOT-1.0", cfg.short_name).into_bytes());
         dids.entry(did::VEHICLE_CONFIG_ID)
             .or_insert_with(|| format!("CFG-{}", cfg.short_name).into_bytes());
-        dids.entry(did::ACTIVE_DIAGNOSTIC_SESSION)
-            .or_insert_with(|| vec![EcuSession::Default as u8]);
         // Mirror SAE J1979 live engine PIDs into ISO 14229-1 OBD-over-UDS 0xF4xx DIDs
         for (pid, uds_did) in [
             (0x05u8, did::OBD_COOLANT_TEMP),
@@ -242,16 +235,7 @@ impl EcuNode {
             .dids
             .entry(did_id)
             .or_insert_with(|| alloc::vec![0u8; buf_len]);
-        if entry.len() < buf_len {
-            entry.resize(buf_len, 0);
-        }
-        if byte_offset < entry.len() {
-            if enabled {
-                entry[byte_offset] |= bit_mask;
-            } else {
-                entry[byte_offset] &= !bit_mask;
-            }
-        }
+        apply_option_bit(entry, buf_len, byte_offset, bit_mask, enabled);
         if requires_security && !self.protected_dids.contains(&did_id) {
             self.protected_dids.push(did_id);
         }
@@ -271,16 +255,7 @@ impl EcuNode {
             .kwp_locals
             .entry(lid)
             .or_insert_with(|| alloc::vec![0u8; buf_len]);
-        if entry.len() < buf_len {
-            entry.resize(buf_len, 0);
-        }
-        if byte_offset < entry.len() {
-            if enabled {
-                entry[byte_offset] |= bit_mask;
-            } else {
-                entry[byte_offset] &= !bit_mask;
-            }
-        }
+        apply_option_bit(entry, buf_len, byte_offset, bit_mask, enabled);
         if requires_security && !self.protected_lids.contains(&lid) {
             self.protected_lids.push(lid);
         }
@@ -320,14 +295,11 @@ impl EcuNode {
             }
             0x04 => {
                 self.active_dtcs.clear();
-                EcuReply {
-                    response_bytes: vec![0x44],
-                    suppress_response: false,
-                    discrepancy: Some((
-                        DiscrepancyKind::MutatingServiceObserved,
-                        "OBD Mode 04 Clear DTCs executed in sandbox".to_string(),
-                    )),
-                }
+                self.mut_reply(
+                    vec![0x44],
+                    false,
+                    "OBD Mode 04 Clear DTCs executed in sandbox".to_string(),
+                )
             }
             0x06 => self.handle_obd_mode06(req),
             0x07 => self.handle_obd_dtc_list(0x47, |d| d.status.is_pending()),
@@ -338,50 +310,10 @@ impl EcuNode {
 
             // === ISO 14229 UDS ===
             0x10 => self.handle_uds_session(req),
-            0x11 => {
-                if req.len() < 2 {
-                    return Self::nrc(
-                        sid,
-                        NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
-                        DiscrepancyKind::MalformedRequest,
-                        "UDS 0x11 missing reset type",
-                    );
-                }
-                let sub = req[1] & 0x7F;
-                self.session = EcuSession::Default;
-                self.security_unlocked = false;
-                self.dids.insert(did::ACTIVE_DIAGNOSTIC_SESSION, vec![0x01]);
-                EcuReply {
-                    response_bytes: vec![0x51, sub],
-                    suppress_response: (req[1] & 0x80) != 0,
-                    discrepancy: Some((
-                        DiscrepancyKind::MutatingServiceObserved,
-                        format!("UDS 0x11 EcuReset(0x{sub:02X}) executed in sandbox"),
-                    )),
-                }
-            }
-            0x14 => {
-                if req.len() < 4 {
-                    return Self::nrc(
-                        sid,
-                        NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
-                        DiscrepancyKind::MalformedRequest,
-                        "UDS 0x14 requires 3-byte groupOfDTC",
-                    );
-                }
-                self.active_dtcs.clear();
-                EcuReply {
-                    response_bytes: vec![0x54],
-                    suppress_response: false,
-                    discrepancy: Some((
-                        DiscrepancyKind::MutatingServiceObserved,
-                        "UDS 0x14 ClearDiagnosticInformation executed in sandbox".to_string(),
-                    )),
-                }
-            }
+            0x11 => self.handle_uds_ecu_reset(req),
+            0x14 => self.handle_uds_clear_dtc(req),
             0x13 => self.handle_kwp_read_dtc_13(),
-            0x17 => self.handle_kwp_read_dtc(req),
-            0x18 => self.handle_kwp_read_dtc(req),
+            0x17 | 0x18 => self.handle_kwp_read_dtc(req),
             0x19 => self.handle_uds_read_dtc(req),
             0x1A => self.handle_kwp_read_ecu_id(req),
             0x21 => self.handle_kwp_read_local_id(req),
@@ -395,8 +327,8 @@ impl EcuNode {
             0x2F => self.handle_uds_io_control_stateful(req),
             0x30 => self.handle_kwp_io_control(req),
             0x31 => self.handle_uds_routine_control_stateful(req),
-            0x34 => self.handle_uds_request_download(req),
-            0x35 => self.handle_uds_request_upload(req),
+            0x34 => self.handle_uds_transfer_request(req, false),
+            0x35 => self.handle_uds_transfer_request(req, true),
             0x36 => self.handle_uds_transfer_data(req),
             0x37 => self.handle_uds_transfer_exit(req),
             0x3B => self.handle_kwp_write_local_id(req),
@@ -762,6 +694,79 @@ impl EcuNode {
         }
     }
 
+    fn handle_uds_ecu_reset(&mut self, req: &[u8]) -> EcuReply {
+        if req.len() < 2 {
+            return Self::nrc(
+                0x11,
+                NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
+                DiscrepancyKind::MalformedRequest,
+                "UDS 0x11 missing reset type",
+            );
+        }
+        let sub = req[1] & 0x7F;
+        self.session = EcuSession::Default;
+        self.security_unlocked = false;
+        self.dids.insert(did::ACTIVE_DIAGNOSTIC_SESSION, vec![0x01]);
+        self.mut_reply(
+            vec![0x51, sub],
+            (req[1] & 0x80) != 0,
+            format!("UDS 0x11 EcuReset(0x{sub:02X}) executed in sandbox"),
+        )
+    }
+
+    fn handle_uds_clear_dtc(&mut self, req: &[u8]) -> EcuReply {
+        if req.len() < 4 {
+            return Self::nrc(
+                0x14,
+                NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
+                DiscrepancyKind::MalformedRequest,
+                "UDS 0x14 requires 3-byte groupOfDTC",
+            );
+        }
+        self.active_dtcs.clear();
+        self.mut_reply(
+            vec![0x54],
+            false,
+            "UDS 0x14 ClearDiagnosticInformation executed in sandbox".to_string(),
+        )
+    }
+
+    fn handle_uds_dtc_record(
+        &self,
+        sub: u8,
+        req: &[u8],
+        record_suffix: &[u8],
+        not_found_msg: &str,
+    ) -> EcuReply {
+        if req.len() < 6 {
+            return Self::nrc(
+                0x19,
+                NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
+                DiscrepancyKind::MalformedRequest,
+                &format!("UDS 0x19 0x{sub:02X} requires 3-byte DTC + record#"),
+            );
+        }
+        let dtc_base = Dtc::from_be_bytes(req[2], req[3]);
+        let ftb = req[4];
+        if let Some(found) = self
+            .active_dtcs
+            .iter()
+            .find(|d| d.base == dtc_base && d.failure_type == ftb)
+        {
+            let mut out = vec![0x59, sub];
+            out.extend_from_slice(&found.to_bytes());
+            out.extend_from_slice(record_suffix);
+            self.ok_reply(out)
+        } else {
+            Self::nrc(
+                0x19,
+                NegativeResponseCode::RequestOutOfRange,
+                DiscrepancyKind::UnsupportedDid,
+                not_found_msg,
+            )
+        }
+    }
+
     fn handle_uds_read_dtc(&self, req: &[u8]) -> EcuReply {
         if req.len() < 2 {
             return Self::nrc(
@@ -782,11 +787,7 @@ impl EcuNode {
                     .count() as u16;
                 let [hi, lo] = count.to_be_bytes();
                 // ISO 14229-1 format identifier 0x01 = ISO_14229-1_DTCFormat
-                EcuReply {
-                    response_bytes: vec![0x59, 0x01, self.status_availability_mask, 0x01, hi, lo],
-                    suppress_response: false,
-                    discrepancy: None,
-                }
+                self.ok_reply(vec![0x59, 0x01, self.status_availability_mask, 0x01, hi, lo])
             }
             0x02 | 0x0F => {
                 let mask = req.get(2).copied().unwrap_or(0xFF);
@@ -796,92 +797,26 @@ impl EcuNode {
                         out.extend_from_slice(&dtc.to_bytes());
                     }
                 }
-                EcuReply {
-                    response_bytes: out,
-                    suppress_response: false,
-                    discrepancy: None,
-                }
+                self.ok_reply(out)
             }
-            0x04 => {
-                // reportDTCSnapshotRecordByDTCNumber
-                if req.len() < 6 {
-                    return Self::nrc(
-                        0x19,
-                        NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
-                        DiscrepancyKind::MalformedRequest,
-                        "UDS 0x19 0x04 requires 3-byte DTC + record#",
-                    );
-                }
-                let dtc_base = Dtc::from_be_bytes(req[2], req[3]);
-                let ftb = req[4];
-                if let Some(found) = self
-                    .active_dtcs
-                    .iter()
-                    .find(|d| d.base == dtc_base && d.failure_type == ftb)
-                {
-                    let mut out = vec![0x59, 0x04];
-                    out.extend_from_slice(&found.to_bytes());
-                    // Snapshot record 0x01 with 1 DID (0xF186 active session)
-                    out.extend_from_slice(&[0x01, 0x01, 0xF1, 0x86, self.session as u8]);
-                    EcuReply {
-                        response_bytes: out,
-                        suppress_response: false,
-                        discrepancy: None,
-                    }
-                } else {
-                    Self::nrc(
-                        0x19,
-                        NegativeResponseCode::RequestOutOfRange,
-                        DiscrepancyKind::UnsupportedDid,
-                        "DTC snapshot not found",
-                    )
-                }
-            }
-            0x06 => {
-                // reportDTCExtendedDataRecordByDTCNumber
-                if req.len() < 6 {
-                    return Self::nrc(
-                        0x19,
-                        NegativeResponseCode::IncorrectMessageLengthOrInvalidFormat,
-                        DiscrepancyKind::MalformedRequest,
-                        "UDS 0x19 0x06 requires 3-byte DTC + record#",
-                    );
-                }
-                let dtc_base = Dtc::from_be_bytes(req[2], req[3]);
-                let ftb = req[4];
-                if let Some(found) = self
-                    .active_dtcs
-                    .iter()
-                    .find(|d| d.base == dtc_base && d.failure_type == ftb)
-                {
-                    let mut out = vec![0x59, 0x06];
-                    out.extend_from_slice(&found.to_bytes());
-                    // Extended data record 0x01: occurrence count = 3, aging = 1
-                    out.extend_from_slice(&[0x01, 0x03, 0x01]);
-                    EcuReply {
-                        response_bytes: out,
-                        suppress_response: false,
-                        discrepancy: None,
-                    }
-                } else {
-                    Self::nrc(
-                        0x19,
-                        NegativeResponseCode::RequestOutOfRange,
-                        DiscrepancyKind::UnsupportedDid,
-                        "DTC extended data not found",
-                    )
-                }
-            }
+            0x04 => self.handle_uds_dtc_record(
+                0x04,
+                req,
+                &[0x01, 0x01, 0xF1, 0x86, self.session as u8],
+                "DTC snapshot not found",
+            ),
+            0x06 => self.handle_uds_dtc_record(
+                0x06,
+                req,
+                &[0x01, 0x03, 0x01],
+                "DTC extended data not found",
+            ),
             0x0A => {
                 let mut out = vec![0x59, 0x0A, self.status_availability_mask];
                 for dtc in &self.active_dtcs {
                     out.extend_from_slice(&dtc.to_bytes());
                 }
-                EcuReply {
-                    response_bytes: out,
-                    suppress_response: false,
-                    discrepancy: None,
-                }
+                self.ok_reply(out)
             }
             _ => self.handle_uds_read_dtc_ext(sub, req),
         }
@@ -1212,6 +1147,56 @@ impl EcuNode {
         }
     }
 
+    fn handle_toyota_a8_write(&mut self, lid: u8, mask: &[u8], written: &[u8]) -> EcuReply {
+        if written.len() != mask.len() {
+            return Self::nrc(
+                0x3B,
+                NegativeResponseCode::SubFunctionNotSupported,
+                DiscrepancyKind::MalformedRequest,
+                &format!(
+                    "Toyota A8 03 0x3B(0x{lid:02X}) expects {} expanded bytes, got {}",
+                    mask.len(),
+                    written.len()
+                ),
+            );
+        }
+        let prev_wire = self.kwp_locals.get(&lid).cloned().unwrap_or_default();
+        let mut merged = alloc::vec![0u8; mask.len()];
+        let _ = canopy_db::toyota_expand_for_a8_mask(&prev_wire, mask, &mut merged);
+        for i in 0..mask.len() {
+            merged[i] = (merged[i] & !mask[i]) | (written[i] & mask[i]);
+        }
+        let mut next_wire = alloc::vec![0u8; mask.len()];
+        let wn =
+            canopy_db::toyota_compress_for_a8_mask(&merged, mask, &mut next_wire).unwrap_or(0);
+        next_wire.truncate(wn);
+        let old_val = self.kwp_locals.insert(lid, next_wire.clone());
+        self.mut_reply(
+            vec![0x7B, lid],
+            false,
+            format!(
+                "Toyota A8 03 0x3B(0x{lid:02X}) {:02X?} -> {:02X?} in sandbox",
+                old_val.as_deref().unwrap_or(&[]),
+                next_wire
+            ),
+        )
+    }
+
+    fn mirror_single_byte_comfort_write(&mut self, lid: u8, val: u8) {
+        for spec in canopy_db::COMFORT_SETTINGS {
+            if spec.write_style == canopy_db::ComfortWriteStyle::SingleByte
+                && self.cfg.request_id == CanId::Standard(spec.tx_id)
+                && spec.write_lid == lid
+                && let Some(rd) = spec.read
+                && let Some(mode) = spec.modes.iter().find(|m| m.write_val == val)
+                && let Some(rv) = mode.read_val
+                && let Some(body) = self.kwp_locals.get_mut(&rd.read_lid)
+            {
+                rd.apply(body, rv);
+            }
+        }
+    }
+
     fn handle_kwp_write_local_id(&mut self, req: &[u8]) -> EcuReply {
         if req.len() < 3 {
             return Self::nrc(
@@ -1232,81 +1217,28 @@ impl EcuNode {
                 ),
             );
         }
-        // Toyota A8 03 Customize enforcement (hardware-verified on 2014 ZVW40):
-        // - 0x3B <lid> payload MUST match the full A8 03 mask length (including zero-mask bytes),
-        //   else real ECUs reject with NRC 0x12.
-        // - Unmasked bits are silently preserved (written &= mask) and stored compressed back into
-        //   0x21 <lid> (zero-mask bytes omitted on wire).
-        if let Some(a8_tlv) = self.toyota_a8.get(&0x03)
-            && let Some(mask) = canopy_db::find_toyota_a8_mask(a8_tlv, lid)
+        // Toyota A8 03 Customize enforcement (hardware-verified on 2014 ZVW40)
+        if let Some(mask) = self
+            .toyota_a8
+            .get(&0x03)
+            .and_then(|tlv| canopy_db::find_toyota_a8_mask(tlv, lid))
+            .map(<[u8]>::to_vec)
         {
-            let written = &req[2..];
-            if written.len() != mask.len() {
-                return Self::nrc(
-                    0x3B,
-                    NegativeResponseCode::SubFunctionNotSupported,
-                    DiscrepancyKind::MalformedRequest,
-                    &format!(
-                        "Toyota A8 03 0x3B(0x{lid:02X}) expects {} expanded bytes, got {}",
-                        mask.len(),
-                        written.len()
-                    ),
-                );
-            }
-            let prev_wire = self.kwp_locals.get(&lid).cloned().unwrap_or_default();
-            let mut merged = alloc::vec![0u8; mask.len()];
-            let _ = canopy_db::toyota_expand_for_a8_mask(&prev_wire, mask, &mut merged);
-            for i in 0..mask.len() {
-                merged[i] = (merged[i] & !mask[i]) | (written[i] & mask[i]);
-            }
-            let mut next_wire = alloc::vec![0u8; mask.len()];
-            let wn = canopy_db::toyota_compress_for_a8_mask(&merged, mask, &mut next_wire)
-                .unwrap_or(0);
-            next_wire.truncate(wn);
-            let old_val = self.kwp_locals.insert(lid, next_wire.clone());
-            return EcuReply {
-                response_bytes: vec![0x7B, lid],
-                suppress_response: false,
-                discrepancy: Some((
-                    DiscrepancyKind::MutatingServiceObserved,
-                    format!(
-                        "Toyota A8 03 0x3B(0x{lid:02X}) {:02X?} -> {:02X?} in sandbox",
-                        old_val.as_deref().unwrap_or(&[]),
-                        next_wire
-                    ),
-                )),
-            };
+            return self.handle_toyota_a8_write(lid, &mask, &req[2..]);
         }
         let old_val = self.kwp_locals.insert(lid, req[2..].to_vec());
-        // Mirror single-byte KWP2000 comfort work-support writes (e.g. Nissan BCM 0x3B <lid> <val>)
-        // into their corresponding 0x21 <read_lid> configuration bitmap so readback matches real hardware.
         if req.len() == 3 {
-            let val = req[2];
-            for spec in canopy_db::COMFORT_SETTINGS {
-                if spec.write_style == canopy_db::ComfortWriteStyle::SingleByte
-                    && self.cfg.request_id == CanId::Standard(spec.tx_id)
-                    && spec.write_lid == lid
-                    && let Some(rd) = spec.read
-                    && let Some(mode) = spec.modes.iter().find(|m| m.write_val == val)
-                    && let Some(rv) = mode.read_val
-                    && let Some(body) = self.kwp_locals.get_mut(&rd.read_lid)
-                {
-                    rd.apply(body, rv);
-                }
-            }
+            self.mirror_single_byte_comfort_write(lid, req[2]);
         }
-        EcuReply {
-            response_bytes: vec![0x7B, lid],
-            suppress_response: false,
-            discrepancy: Some((
-                DiscrepancyKind::MutatingServiceObserved,
-                format!(
-                    "KWP 0x3B WriteDataByLocalId(0x{lid:02X}) {:02X?} -> {:02X?} in sandbox",
-                    old_val.as_deref().unwrap_or(&[]),
-                    &req[2..]
-                ),
-            )),
-        }
+        self.mut_reply(
+            vec![0x7B, lid],
+            false,
+            format!(
+                "KWP 0x3B WriteDataByLocalId(0x{lid:02X}) {:02X?} -> {:02X?} in sandbox",
+                old_val.as_deref().unwrap_or(&[]),
+                &req[2..]
+            ),
+        )
     }
 
     fn handle_kwp_io_control(&self, req: &[u8]) -> EcuReply {
@@ -1387,6 +1319,25 @@ impl EcuNode {
             response_bytes: vec![0x7F, sid, code as u8],
             suppress_response: false,
             discrepancy: Some((kind, detail.to_string())),
+        }
+    }
+}
+
+fn apply_option_bit(
+    entry: &mut Vec<u8>,
+    buf_len: usize,
+    byte_offset: usize,
+    bit_mask: u8,
+    enabled: bool,
+) {
+    if entry.len() < buf_len {
+        entry.resize(buf_len, 0);
+    }
+    if let Some(slot) = entry.get_mut(byte_offset) {
+        if enabled {
+            *slot |= bit_mask;
+        } else {
+            *slot &= !bit_mask;
         }
     }
 }

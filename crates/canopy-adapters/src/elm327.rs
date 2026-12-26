@@ -181,6 +181,29 @@ impl VirtualElm327 {
         out
     }
 
+    fn clear_isotp_buffers(&mut self) {
+        self.pending_cf_frames.clear();
+        self.rx_isotp_buf.clear();
+        self.rx_isotp_expected = 0;
+        self.rx_isotp_ext_addr = None;
+    }
+
+    fn format_frame_line(&self, id: CanId, payload: &[u8]) -> String {
+        let data = format_hex(payload, self.spaces);
+        if !self.headers {
+            return data;
+        }
+        let id_str = match id {
+            CanId::Standard(v) => format!("{v:03X}"),
+            CanId::Extended(v) => format!("{v:08X}"),
+        };
+        if self.spaces {
+            format!("{id_str} {data}")
+        } else {
+            format!("{id_str}{data}")
+        }
+    }
+
     fn handle_at(&mut self, at: &str, eol: &str) -> String {
         match at {
             "Z" => {
@@ -230,242 +253,131 @@ impl VirtualElm327 {
                 self.headers = true;
                 String::from("OK")
             }
-            "CAF0" => {
-                self.auto_format = false;
-                self.pending_cf_frames.clear();
-                self.rx_isotp_buf.clear();
-                self.rx_isotp_expected = 0;
-                self.rx_isotp_ext_addr = None;
+            "CAF0" | "CAF1" => {
+                self.auto_format = at == "CAF1";
+                self.clear_isotp_buffers();
                 String::from("OK")
             }
-            "CAF1" => {
-                self.auto_format = true;
-                self.pending_cf_frames.clear();
-                self.rx_isotp_buf.clear();
-                self.rx_isotp_expected = 0;
-                self.rx_isotp_ext_addr = None;
+            "CFC0" | "CFC1" => {
+                self.flow_control_auto = at == "CFC1";
+                if self.flow_control_auto {
+                    self.pending_cf_frames.clear();
+                }
                 String::from("OK")
             }
-            "CFC0" => {
-                self.flow_control_auto = false;
-                String::from("OK")
-            }
-            "CFC1" => {
-                self.flow_control_auto = true;
-                self.pending_cf_frames.clear();
-                String::from("OK")
-            }
-            "RV" => {
-                let whole = self.battery_volts_mv / 1000;
-                let tenths = (self.battery_volts_mv % 1000) / 100;
-                format!("{whole}.{tenths}V")
-            }
-            "DP" => String::from(match self.protocol_code {
-                1 => "AUTO, SAE J1850 PWM",
-                2 => "AUTO, SAE J1850 VPW",
-                3 => "AUTO, ISO 9141-2",
-                4 => "AUTO, ISO 14230-4 (KWP 5BAUD)",
-                5 => "AUTO, ISO 14230-4 (KWP FAST)",
-                6 => "AUTO, ISO 15765-4 (CAN 11/500)",
-                7 => "AUTO, ISO 15765-4 (CAN 29/500)",
-                8 => "AUTO, ISO 15765-4 (CAN 11/250)",
-                9 => "AUTO, ISO 15765-4 (CAN 29/250)",
-                0xA => "AUTO, SAE J1939 (CAN 29/250)",
-                0xB => "AUTO, USER1 CAN (11/125)",
-                0xC => "AUTO, USER2 CAN (11/50)",
-                _ => "AUTO, ISO 15765-4 (CAN 11/500)",
-            }),
+            "RV" => format!(
+                "{}.{}V",
+                self.battery_volts_mv / 1000,
+                (self.battery_volts_mv % 1000) / 100
+            ),
+            "DP" => String::from(protocol_description(self.protocol_code)),
             "DPN" => format!("A{:X}", self.protocol_code),
             "CRA" => {
                 self.rx_filter = None;
                 String::from("OK")
             }
-            // Common Android app AT commands (Carista, LeafSpy, Dr. Prius, Hybrid Assistant, Torque, FORScan)
             "CEA" => {
                 self.can_ext_addr = None;
                 String::from("OK")
             }
+            "IGN" => String::from("ON"),
+            "CS" => String::from("T:00 R:00"),
+            "MA" => self.handle_at_monitor_all(eol),
+            "FI" | "SI" => {
+                if matches!(self.protocol_code, 3..=5) {
+                    String::from("BUS INIT: OK")
+                } else {
+                    String::from("BUS INIT: ERROR")
+                }
+            }
             "AL" | "NL" | "M0" | "M1" | "V0" | "V1" | "R0" | "R1" | "PC" | "AR" | "D0" | "D1"
-            | "BI" | "KW" | "KW0" | "KW1" | "CS" | "IGN" | "CSM0" | "CSM1" | "LP" | "MA" | "FI"
-            | "SI" => {
-                if at == "IGN" {
-                    String::from("ON")
-                } else if at == "CS" {
-                    String::from("T:00 R:00")
-                } else if at == "MA" {
-                    let matching: Vec<_> = self
-                        .vehicle
-                        .passive_frames
-                        .iter()
-                        .filter(|(id, _)| self.rx_filter.is_none_or(|f| f == *id))
-                        .take(if self.rx_filter.is_some() { 1 } else { 4 })
-                        .collect();
-                    if matching.is_empty() {
-                        String::from("NO DATA")
-                    } else {
-                        let eol = if self.linefeeds { "\r\n" } else { "\r" };
-                        let mut out = Vec::with_capacity(matching.len());
-                        for (id, payload) in matching {
-                            let data_str = format_hex(payload, self.spaces);
-                            if self.headers {
-                                let id_str = match id {
-                                    CanId::Standard(v) => format!("{v:03X}"),
-                                    CanId::Extended(v) => format!("{v:08X}"),
-                                };
-                                if self.spaces {
-                                    out.push(format!("{id_str} {data_str}"));
-                                } else {
-                                    out.push(format!("{id_str}{data_str}"));
-                                }
-                            } else {
-                                out.push(data_str);
-                            }
-                        }
-                        out.join(eol)
-                    }
-                } else if at == "FI" || at == "SI" {
-                    // ELM327 v1.0 Fast/Slow Init (ISO 14230-4 / 9141-2): never reply '?' on genuine ELM327.
-                    if matches!(self.protocol_code, 3..=5) {
-                        String::from("BUS INIT: OK")
-                    } else {
-                        String::from("BUS INIT: ERROR")
-                    }
-                } else {
+            | "BI" | "KW" | "KW0" | "KW1" | "CSM0" | "CSM1" | "LP" => String::from("OK"),
+            _ if at.starts_with("CV") && at.len() == 6 => match at[2..].parse::<u16>() {
+                Ok(cv) => {
+                    self.battery_volts_mv = if cv == 0 { 14200 } else { cv.saturating_mul(10) };
                     String::from("OK")
                 }
-            }
-            _ if at.starts_with("CV") && at.len() == 6 => {
-                // ELM327 Calibrate Voltage (`ATCV dddd`, e.g. `ATCV 1424` -> 14.24V, `ATCV 0000` -> reset)
-                if let Ok(centivolts) = at[2..].parse::<u16>() {
-                    self.battery_volts_mv = if centivolts == 0 {
-                        14200
-                    } else {
-                        centivolts.saturating_mul(10)
-                    };
-                    String::from("OK")
-                } else {
-                    String::from("?")
-                }
-            }
-            _ if at.starts_with("SP") => {
-                let arg = &at[2..];
-                if arg == "0" || arg == "00" || arg == "DEF" {
-                    let is_ext = self.vehicle.default_link.protocol == LinkProtocol::Iso15765Can29;
-                    self.protocol_code = if is_ext { 7 } else { 6 };
-                    self.can_fd = false;
-                    self.active_bus = CanBusChannel::HsCan;
-                    String::from("OK")
-                } else if let Ok(v) = u8::from_str_radix(arg, 16) {
-                    self.protocol_code = v;
-                    self.can_fd = false;
-                    self.active_bus = match v {
-                        3..=5 => CanBusChannel::LegacyKLine,
-                        0xB => CanBusChannel::MsCan,
-                        0xC => CanBusChannel::SwCan,
-                        _ => CanBusChannel::HsCan,
-                    };
-                    String::from("OK")
-                } else {
-                    String::from("?")
-                }
-            }
-            _ if at.starts_with("TP") => {
-                let arg = &at[2..];
-                if let Ok(v) = u8::from_str_radix(arg, 16) {
+                Err(_) => String::from("?"),
+            },
+            _ if at.starts_with("SP") => self.handle_at_set_protocol(&at[2..]),
+            _ if at.starts_with("TP") => match u8::from_str_radix(&at[2..], 16) {
+                Ok(v) => {
                     self.protocol_code = v;
                     String::from("OK")
-                } else {
-                    String::from("?")
                 }
-            }
-            _ if at.starts_with("CP") => {
-                let hex = &at[2..];
-                if hex.len() == 2
-                    && let Ok(prio) = u8::from_str_radix(hex, 16)
-                {
+                Err(_) => String::from("?"),
+            },
+            _ if at.starts_with("CP") => match parse_hex_u8(&at[2..]) {
+                Some(prio) => {
                     self.can_priority = prio & 0x1F;
-                    return String::from("OK");
-                }
-                String::from("?")
-            }
-            _ if at.starts_with("SH") => {
-                let hex = &at[2..];
-                if hex.len() == 3 {
-                    if let Ok(id) = u16::from_str_radix(hex, 16)
-                        && let Some(cid) = CanId::standard(id)
-                    {
-                        self.tx_header = cid;
-                        return String::from("OK");
-                    }
-                } else if hex.len() == 6
-                    && let Ok(low24) = u32::from_str_radix(hex, 16)
-                {
-                    // Per ELM327 spec: 6-hex ATSH combines the 5-bit ATCP priority byte (default 0x18)
-                    // with the 24-bit header (e.g. ATCP18 + ATSHDA10F1 -> 0x18DA10F1, ATCP17 + ATSHFC0076 -> 0x17FC0076).
-                    let full = (((self.can_priority & 0x1F) as u32) << 24) | (low24 & 0x00FF_FFFF);
-                    if let Some(cid) = CanId::extended(full) {
-                        self.tx_header = cid;
-                        return String::from("OK");
-                    }
-                } else if hex.len() == 8
-                    && let Ok(id) = u32::from_str_radix(hex, 16)
-                    && let Some(cid) = CanId::extended(id)
-                {
-                    self.tx_header = cid;
-                    return String::from("OK");
-                }
-                String::from("?")
-            }
-            _ if at.starts_with("CRA") => {
-                let hex = &at[3..];
-                if hex.len() == 3 {
-                    if let Ok(id) = u16::from_str_radix(hex, 16) {
-                        self.rx_filter = CanId::standard(id);
-                        return String::from("OK");
-                    }
-                } else if hex.len() == 8
-                    && let Ok(id) = u32::from_str_radix(hex, 16)
-                {
-                    self.rx_filter = CanId::extended(id);
-                    return String::from("OK");
-                }
-                String::from("?")
-            }
-            _ if at.starts_with("CEA") => {
-                let hex = &at[3..];
-                if hex.len() == 2
-                    && let Ok(ea) = u8::from_str_radix(hex, 16)
-                {
-                    self.can_ext_addr = Some(ea);
-                    return String::from("OK");
-                }
-                String::from("?")
-            }
-            _ if at.starts_with("ST")
-                || at.starts_with("SW")
-                || at.starts_with("TA")
-                || at.starts_with("AT")
-                || at.starts_with("CP")
-                || at.starts_with("CF")
-                || at.starts_with("CM")
-                || at.starts_with("PB")
-                || at.starts_with("PP")
-                || at.starts_with("BRD")
-                || at.starts_with("BRT")
-                || at.starts_with("MR")
-                || at.starts_with("MT")
-                || at.starts_with("FCSH")
-                || at.starts_with("FCSD")
-                || at.starts_with("FCSM") =>
-            {
-                if at.starts_with("MR") || at.starts_with("MT") {
-                    String::from("NO DATA")
-                } else {
                     String::from("OK")
                 }
-            }
+                None => String::from("?"),
+            },
+            _ if at.starts_with("SH") => match parse_can_id(&at[2..], Some(self.can_priority)) {
+                Some(cid) => {
+                    self.tx_header = cid;
+                    String::from("OK")
+                }
+                None => String::from("?"),
+            },
+            _ if at.starts_with("CRA") => match parse_can_id(&at[3..], None) {
+                Some(cid) => {
+                    self.rx_filter = Some(cid);
+                    String::from("OK")
+                }
+                None => String::from("?"),
+            },
+            _ if at.starts_with("CEA") => match parse_hex_u8(&at[3..]) {
+                Some(ea) => {
+                    self.can_ext_addr = Some(ea);
+                    String::from("OK")
+                }
+                None => String::from("?"),
+            },
+            _ if at.starts_with("MR") || at.starts_with("MT") => String::from("NO DATA"),
+            _ if matches_ok_at_prefix(at) => String::from("OK"),
             _ => String::from("?"),
         }
+    }
+
+    fn handle_at_monitor_all(&self, eol: &str) -> String {
+        let limit = if self.rx_filter.is_some() { 1 } else { 4 };
+        let lines: Vec<String> = self
+            .vehicle
+            .passive_frames
+            .iter()
+            .filter(|(id, _)| self.rx_filter.is_none_or(|f| f == *id))
+            .take(limit)
+            .map(|(id, payload)| self.format_frame_line(*id, payload))
+            .collect();
+        if lines.is_empty() {
+            String::from("NO DATA")
+        } else {
+            lines.join(eol)
+        }
+    }
+
+    fn handle_at_set_protocol(&mut self, arg: &str) -> String {
+        if arg == "0" || arg == "00" || arg == "DEF" {
+            let is_ext = self.vehicle.default_link.protocol == LinkProtocol::Iso15765Can29;
+            self.protocol_code = if is_ext { 7 } else { 6 };
+            self.can_fd = false;
+            self.active_bus = CanBusChannel::HsCan;
+            return String::from("OK");
+        }
+        let Ok(v) = u8::from_str_radix(arg, 16) else {
+            return String::from("?");
+        };
+        self.protocol_code = v;
+        self.can_fd = false;
+        self.active_bus = match v {
+            3..=5 => CanBusChannel::LegacyKLine,
+            0xB => CanBusChannel::MsCan,
+            0xC => CanBusChannel::SwCan,
+            _ => CanBusChannel::HsCan,
+        };
+        String::from("OK")
     }
 
     fn handle_st(&mut self, cmd: &str, eol: &str) -> String {
@@ -477,111 +389,189 @@ impl VirtualElm327 {
                 self.can_ext_addr = None;
                 String::from("OK")
             }
-            _ if cmd.starts_with("STCAF1,") => {
-                let hex = &cmd["STCAF1,".len()..];
-                if hex.len() == 2
-                    && let Ok(ea) = u8::from_str_radix(hex, 16)
-                {
+            _ if cmd.starts_with("STCAF1,") => match parse_hex_u8(&cmd["STCAF1,".len()..]) {
+                Some(ea) => {
                     self.can_ext_addr = Some(ea);
                     String::from("OK")
-                } else {
-                    String::from("?")
                 }
-            }
+                None => String::from("?"),
+            },
             _ if cmd.starts_with("STP") && cmd.len() == 5 && !cmd.starts_with("STPX") => {
-                // STN2120 multi-bus protocol selector:
-                // 31..36 = HS-CAN, 51..56 = MS-CAN (125k), 61..64 = SW-CAN (33.3k), 71..74 = ISO 15765 CAN-FD
-                match &cmd[3..] {
-                    "31" | "33" | "35" => {
-                        self.protocol_code = 6;
-                        self.can_fd = false;
-                        self.active_bus = CanBusChannel::HsCan;
-                        String::from("OK")
+                if let Some((proto, fd, bus)) = match &cmd[3..] {
+                    "31" | "33" | "35" => Some((6, false, CanBusChannel::HsCan)),
+                    "32" | "34" | "36" => Some((7, false, CanBusChannel::HsCan)),
+                    "51" | "52" | "53" | "54" | "55" | "56" => {
+                        Some((0xB, false, CanBusChannel::MsCan))
                     }
-                    "32" | "34" | "36" => {
-                        self.protocol_code = 7;
-                        self.can_fd = false;
-                        self.active_bus = CanBusChannel::HsCan;
-                        String::from("OK")
-                    }
-                    "51" | "53" | "55" => {
-                        self.protocol_code = 0xB;
-                        self.can_fd = false;
-                        self.active_bus = CanBusChannel::MsCan;
-                        String::from("OK")
-                    }
-                    "52" | "54" | "56" => {
-                        self.protocol_code = 0xB;
-                        self.can_fd = false;
-                        self.active_bus = CanBusChannel::MsCan;
-                        String::from("OK")
-                    }
-                    "61" | "62" | "63" | "64" => {
-                        self.protocol_code = 0xC;
-                        self.can_fd = false;
-                        self.active_bus = CanBusChannel::SwCan;
-                        String::from("OK")
-                    }
-                    "71" | "73" => {
-                        self.protocol_code = 6;
-                        self.can_fd = true;
-                        self.active_bus = CanBusChannel::CanFd;
-                        String::from("OK")
-                    }
-                    "72" | "74" => {
-                        self.protocol_code = 7;
-                        self.can_fd = true;
-                        self.active_bus = CanBusChannel::CanFd;
-                        String::from("OK")
-                    }
-                    _ => String::from("OK"),
+                    "61" | "62" | "63" | "64" => Some((0xC, false, CanBusChannel::SwCan)),
+                    "71" | "73" => Some((6, true, CanBusChannel::CanFd)),
+                    "72" | "74" => Some((7, true, CanBusChannel::CanFd)),
+                    _ => None,
+                } {
+                    self.protocol_code = proto;
+                    self.can_fd = fd;
+                    self.active_bus = bus;
                 }
+                String::from("OK")
             }
-            _ if cmd.starts_with("STPX") => {
-                // STN2120 segmented arbitrary-length TX/RX: `STPX H:<hdr>,D:<hex>[,R:<cnt>]`
-                let body = &cmd[4..];
-                let mut data_hex: Option<&str> = None;
-                let prev_header = self.tx_header;
-                let mut changed_header = false;
-                for part in body.split(',') {
-                    if let Some(h) = part.strip_prefix("H:") {
-                        if h.len() == 3
-                            && let Ok(id) = u16::from_str_radix(h, 16)
-                            && let Some(cid) = CanId::standard(id)
-                        {
-                            self.tx_header = cid;
-                            changed_header = true;
-                        } else if h.len() == 8
-                            && let Ok(id) = u32::from_str_radix(h, 16)
-                            && let Some(cid) = CanId::extended(id)
-                        {
-                            self.tx_header = cid;
-                            changed_header = true;
-                        }
-                    } else if let Some(d) = part.strip_prefix("D:") {
-                        data_hex = Some(d);
-                    }
-                }
-                let res = match data_hex {
-                    Some(d) if !d.is_empty() => {
-                        let prev_caf = self.auto_format;
-                        self.auto_format = true;
-                        let out = self.handle_hex_request(d, eol);
-                        self.auto_format = prev_caf;
-                        out
-                    }
-                    _ => String::from("?"),
-                };
-                if changed_header {
-                    self.tx_header = prev_header;
-                }
-                res
-            }
+            _ if cmd.starts_with("STPX") => self.handle_stpx(&cmd[4..], eol),
             // Do not claim vLinker (`VTI`/`VT*`) unless vLinker's proprietary `vtswgp` framing is implemented.
             _ if cmd.starts_with("VT") => String::from("?"),
             _ if cmd.starts_with("ST") => String::from("OK"),
             _ => String::from("?"),
         }
+    }
+
+    fn handle_stpx(&mut self, body: &str, eol: &str) -> String {
+        let mut data_hex: Option<&str> = None;
+        let prev_header = self.tx_header;
+        let mut changed_header = false;
+        for part in body.split(',') {
+            if let Some(h) = part.strip_prefix("H:") {
+                if let Some(cid) = parse_can_id(h, None) {
+                    self.tx_header = cid;
+                    changed_header = true;
+                }
+            } else if let Some(d) = part.strip_prefix("D:") {
+                data_hex = Some(d);
+            }
+        }
+        let res = match data_hex {
+            Some(d) if !d.is_empty() => {
+                let prev_caf = self.auto_format;
+                self.auto_format = true;
+                let out = self.handle_hex_request(d, eol);
+                self.auto_format = prev_caf;
+                out
+            }
+            _ => String::from("?"),
+        };
+        if changed_header {
+            self.tx_header = prev_header;
+        }
+        res
+    }
+
+    fn unwrap_manual_isotp(&mut self, raw_bytes: &[u8], eol: &str) -> ManualIsoTpAction {
+        let mut ea = self.can_ext_addr;
+        if ea.is_none()
+            && raw_bytes.len() >= 2
+            && self
+                .vehicle
+                .ecus
+                .iter()
+                .any(|e| e.cfg.request_id == self.tx_header && e.ext_addr == Some(raw_bytes[0]))
+        {
+            ea = Some(raw_bytes[0]);
+        }
+        let body = if let Some(a) = ea
+            && raw_bytes.len() >= 2
+            && raw_bytes[0] == a
+        {
+            &raw_bytes[1..]
+        } else {
+            raw_bytes
+        };
+        match body[0] >> 4 {
+            0x3 => {
+                if self.pending_cf_frames.is_empty() {
+                    ManualIsoTpAction::Immediate(String::from("NO DATA"))
+                } else {
+                    let out = self.pending_cf_frames.join(eol);
+                    self.pending_cf_frames.clear();
+                    ManualIsoTpAction::Immediate(out)
+                }
+            }
+            0x1 if body.len() >= 2 => {
+                let total_len = (((body[0] & 0x0F) as usize) << 8) | (body[1] as usize);
+                self.rx_isotp_buf.clear();
+                self.rx_isotp_buf.extend_from_slice(&body[2..]);
+                self.rx_isotp_expected = total_len;
+                self.rx_isotp_ext_addr = ea;
+                let resp_id = self
+                    .vehicle
+                    .ecus
+                    .iter()
+                    .find(|e| e.cfg.request_id == self.tx_header && e.ext_addr == ea)
+                    .or_else(|| {
+                        self.vehicle
+                            .ecus
+                            .iter()
+                            .find(|e| e.cfg.request_id == self.tx_header)
+                    })
+                    .map(|e| e.cfg.response_id)
+                    .or(self.rx_filter)
+                    .unwrap_or(CanId::Standard(0x7E8));
+                let mut fc = [0x55u8; 8];
+                if let Some(a) = ea {
+                    fc[..4].copy_from_slice(&[a, 0x30, 0x00, 0x00]);
+                } else {
+                    fc[..3].copy_from_slice(&[0x30, 0x00, 0x00]);
+                }
+                ManualIsoTpAction::Immediate(self.format_frame_line(resp_id, &fc))
+            }
+            0x2 if self.rx_isotp_expected > 0 => {
+                if self.rx_isotp_ext_addr.is_some() {
+                    ea = self.rx_isotp_ext_addr;
+                }
+                self.rx_isotp_buf.extend_from_slice(&body[1..]);
+                if self.rx_isotp_buf.len() < self.rx_isotp_expected {
+                    return ManualIsoTpAction::Immediate(String::from("NO DATA"));
+                }
+                let mut assembled = core::mem::take(&mut self.rx_isotp_buf);
+                assembled.truncate(self.rx_isotp_expected);
+                self.rx_isotp_expected = 0;
+                self.rx_isotp_ext_addr = None;
+                ManualIsoTpAction::Dispatch {
+                    ea,
+                    payload: assembled,
+                }
+            }
+            0x0 => {
+                let sf_len = (body[0] & 0x0F) as usize;
+                let payload = if (1..=7).contains(&sf_len) && body.len() > sf_len {
+                    body[1..1 + sf_len].to_vec()
+                } else {
+                    body.to_vec()
+                };
+                ManualIsoTpAction::Dispatch { ea, payload }
+            }
+            _ => ManualIsoTpAction::Dispatch {
+                ea,
+                payload: body.to_vec(),
+            },
+        }
+    }
+
+    fn route_request(
+        &mut self,
+        effective_ea: Option<u8>,
+        req_bytes: &[u8],
+    ) -> Vec<canopy_emu::vehicle::RoutedResponse> {
+        let replies = if let Some(ea) = effective_ea {
+            match self
+                .vehicle
+                .exchange_extended_pdu(self.tx_header, ea, req_bytes)
+            {
+                Some(ext_reply) => alloc::vec![ext_reply],
+                None if self.vehicle.universal_capture => Vec::new(),
+                None => self.vehicle.exchange_pdu(self.tx_header, req_bytes),
+            }
+        } else {
+            self.vehicle.exchange_pdu(self.tx_header, req_bytes)
+        };
+        let mut filtered: Vec<_> = replies
+            .into_iter()
+            .filter(|r| self.rx_filter.is_none_or(|f| f == r.response_id))
+            .collect();
+        if filtered.is_empty() && self.vehicle.universal_capture {
+            filtered = self
+                .vehicle
+                .exchange_universal_fallback(self.tx_header, self.rx_filter, effective_ea, req_bytes)
+                .into_iter()
+                .collect();
+        }
+        filtered
     }
 
     fn handle_hex_request(&mut self, compact: &str, eol: &str) -> String {
@@ -598,163 +588,17 @@ impl VirtualElm327 {
             return String::from("?");
         }
 
-        // In ATCAF0 (manual ISO-TP formatting, used by LeafSpy Pro, Carista, CarScanner, and CANopy):
-        // - Detect implicit extended addressing when byte 0 matches an extended-address ECU on `tx_header`.
-        // - Flow Control `30 xx yy` flushes buffered Consecutive Frames (when ATCFC0).
-        // - First Frame `1L LL ...` buffers multi-frame TX and replies with an ECU Flow Control frame.
-        // - Consecutive Frame `2N ...` appends to buffered multi-frame TX until complete.
-        // - Single Frame `0L <L bytes...>` unwraps the explicit ISO-TP PCI length byte.
-        let mut effective_ea = self.can_ext_addr;
-        let req_bytes: Vec<u8> = if !self.auto_format {
-            if effective_ea.is_none()
-                && raw_bytes.len() >= 2
-                && self
-                    .vehicle
-                    .ecus
-                    .iter()
-                    .any(|e| e.cfg.request_id == self.tx_header && e.ext_addr == Some(raw_bytes[0]))
-            {
-                effective_ea = Some(raw_bytes[0]);
-            }
-            let body = if let Some(ea) = effective_ea
-                && raw_bytes.len() >= 2
-                && raw_bytes[0] == ea
-            {
-                &raw_bytes[1..]
-            } else {
-                &raw_bytes[..]
-            };
-            let pci = body[0] >> 4;
-            if pci == 0x3 {
-                if self.pending_cf_frames.is_empty() {
-                    return String::from("NO DATA");
-                }
-                let out = self.pending_cf_frames.join(eol);
-                self.pending_cf_frames.clear();
-                return out;
-            } else if pci == 0x1 && body.len() >= 2 {
-                let total_len = (((body[0] & 0x0F) as usize) << 8) | (body[1] as usize);
-                self.rx_isotp_buf.clear();
-                self.rx_isotp_buf.extend_from_slice(&body[2..]);
-                self.rx_isotp_expected = total_len;
-                self.rx_isotp_ext_addr = effective_ea;
-                // Find the responding ECU CAN ID for the Flow Control frame
-                let resp_id = self
-                    .vehicle
-                    .ecus
-                    .iter()
-                    .find(|e| e.cfg.request_id == self.tx_header && e.ext_addr == effective_ea)
-                    .or_else(|| {
-                        self.vehicle
-                            .ecus
-                            .iter()
-                            .find(|e| e.cfg.request_id == self.tx_header)
-                    })
-                    .map(|e| e.cfg.response_id)
-                    .or(self.rx_filter)
-                    .unwrap_or(CanId::Standard(0x7E8));
-                let id_str = match resp_id {
-                    CanId::Standard(id) => format!("{id:03X}"),
-                    CanId::Extended(id) => format!("{id:08X}"),
-                };
-                let mut fc = [0x55u8; 8];
-                if let Some(ea) = effective_ea {
-                    fc[0] = ea;
-                    fc[1] = 0x30;
-                    fc[2] = 0x00;
-                    fc[3] = 0x00;
-                } else {
-                    fc[0] = 0x30;
-                    fc[1] = 0x00;
-                    fc[2] = 0x00;
-                }
-                let data_str = format_hex(&fc, self.spaces);
-                return if self.headers {
-                    if self.spaces {
-                        format!("{id_str} {data_str}")
-                    } else {
-                        format!("{id_str}{data_str}")
-                    }
-                } else {
-                    data_str
-                };
-            } else if pci == 0x2 && self.rx_isotp_expected > 0 {
-                if self.rx_isotp_ext_addr.is_some() {
-                    effective_ea = self.rx_isotp_ext_addr;
-                }
-                self.rx_isotp_buf.extend_from_slice(&body[1..]);
-                if self.rx_isotp_buf.len() < self.rx_isotp_expected {
-                    return String::from("NO DATA");
-                }
-                let mut assembled = core::mem::take(&mut self.rx_isotp_buf);
-                assembled.truncate(self.rx_isotp_expected);
-                self.rx_isotp_expected = 0;
-                self.rx_isotp_ext_addr = None;
-                assembled
-            } else if pci == 0x0 {
-                let sf_len = (body[0] & 0x0F) as usize;
-                if (1..=7).contains(&sf_len) && body.len() > sf_len {
-                    body[1..1 + sf_len].to_vec()
-                } else {
-                    body.to_vec()
-                }
-            } else {
-                body.to_vec()
+        let (effective_ea, req_bytes) = if !self.auto_format {
+            match self.unwrap_manual_isotp(&raw_bytes, eol) {
+                ManualIsoTpAction::Immediate(reply) => return reply,
+                ManualIsoTpAction::Dispatch { ea, payload } => (ea, payload),
             }
         } else {
-            raw_bytes
+            (self.can_ext_addr, raw_bytes)
         };
 
         self.pending_cf_frames.clear();
-        let mut replies = if let Some(ea) = effective_ea {
-            if let Some(ext_reply) = self
-                .vehicle
-                .exchange_extended_pdu(self.tx_header, ea, &req_bytes)
-            {
-                alloc::vec![ext_reply]
-            } else if self.vehicle.universal_capture {
-                self.vehicle
-                    .exchange_universal_fallback(self.tx_header, self.rx_filter, Some(ea), &req_bytes)
-                    .into_iter()
-                    .collect()
-            } else {
-                self.vehicle.exchange_pdu(self.tx_header, &req_bytes)
-            }
-        } else {
-            let r = self.vehicle.exchange_pdu(self.tx_header, &req_bytes);
-            if r.is_empty() && self.vehicle.universal_capture {
-                self.vehicle
-                    .exchange_universal_fallback(self.tx_header, self.rx_filter, None, &req_bytes)
-                    .into_iter()
-                    .collect()
-            } else {
-                r
-            }
-        };
-        if replies.is_empty() && self.vehicle.universal_capture {
-            replies = self
-                .vehicle
-                .exchange_universal_fallback(self.tx_header, self.rx_filter, effective_ea, &req_bytes)
-                .into_iter()
-                .collect();
-        }
-        let mut filtered: Vec<_> = replies
-            .into_iter()
-            .filter(|r| self.rx_filter.is_none_or(|f| f == r.response_id))
-            .collect();
-        if filtered.is_empty() && self.vehicle.universal_capture {
-            filtered = self
-                .vehicle
-                .exchange_universal_fallback(
-                    self.tx_header,
-                    self.rx_filter,
-                    effective_ea,
-                    &req_bytes,
-                )
-                .into_iter()
-                .collect();
-        }
-
+        let filtered = self.route_request(effective_ea, &req_bytes);
         if filtered.is_empty() {
             return String::from("NO DATA");
         }
@@ -763,75 +607,7 @@ impl VirtualElm327 {
         for reply in filtered {
             let reply_ea = reply.resp_ext_addr.or(effective_ea);
             if self.headers || !self.auto_format {
-                let mut frame_lines = Vec::new();
-                let id_str = match reply.response_id {
-                    CanId::Standard(id) => format!("{id:03X}"),
-                    CanId::Extended(id) => format!("{id:08X}"),
-                };
-                if let Some(ea) = reply_ea {
-                    // ISO 15765-2 Extended Addressing (e.g. Toyota 0x750->0x758 with ATCEA40):
-                    // Byte 0 of every CAN frame carries the target/source extended address `ea`.
-                    let mut raw_frames: Vec<[u8; 8]> = Vec::new();
-                    if reply.payload.len() <= 6 {
-                        let mut f = [0x55u8; 8];
-                        f[0] = ea;
-                        f[1] = reply.payload.len() as u8;
-                        f[2..2 + reply.payload.len()].copy_from_slice(&reply.payload);
-                        raw_frames.push(f);
-                    } else {
-                        let len = reply.payload.len();
-                        let mut ff = [0x55u8; 8];
-                        ff[0] = ea;
-                        ff[1] = 0x10 | (((len >> 8) as u8) & 0x0F);
-                        ff[2] = (len & 0xFF) as u8;
-                        ff[3..8].copy_from_slice(&reply.payload[..5]);
-                        raw_frames.push(ff);
-                        let mut off = 5usize;
-                        let mut sn = 1u8;
-                        while off < len {
-                            let take = (len - off).min(6);
-                            let mut cf = [0x55u8; 8];
-                            cf[0] = ea;
-                            cf[1] = 0x20 | (sn & 0x0F);
-                            cf[2..2 + take].copy_from_slice(&reply.payload[off..off + take]);
-                            raw_frames.push(cf);
-                            off += take;
-                            sn = sn.wrapping_add(1) & 0x0F;
-                        }
-                    }
-                    for f in raw_frames {
-                        let data_str = format_hex(&f, self.spaces);
-                        if self.headers {
-                            if self.spaces {
-                                frame_lines.push(format!("{id_str} {data_str}"));
-                            } else {
-                                frame_lines.push(format!("{id_str}{data_str}"));
-                            }
-                        } else {
-                            frame_lines.push(data_str);
-                        }
-                    }
-                } else {
-                    // Use 0x00 ISO 15765-2 padding on 29-bit CAN so 3rd-party 29-bit DTC parsers
-                    // never misinterpret 0x55 fill bytes as a phantom C155555 fault code.
-                    let pad = match reply.response_id {
-                        CanId::Extended(_) => 0x00,
-                        CanId::Standard(_) => 0x55,
-                    };
-                    let mut tx = IsoTpTx::new(reply.response_id, &reply.payload, pad);
-                    while let Some(frame) = tx.next_frame() {
-                        let data_str = format_hex(frame.payload(), self.spaces);
-                        if self.headers {
-                            if self.spaces {
-                                frame_lines.push(format!("{id_str} {data_str}"));
-                            } else {
-                                frame_lines.push(format!("{id_str}{data_str}"));
-                            }
-                        } else {
-                            frame_lines.push(data_str);
-                        }
-                    }
-                }
+                let frame_lines = self.encode_reply_frames(reply.response_id, reply_ea, &reply.payload);
                 if !self.auto_format && !self.flow_control_auto && frame_lines.len() > 1 {
                     lines.push(frame_lines[0].clone());
                     self.pending_cf_frames.extend_from_slice(&frame_lines[1..]);
@@ -841,29 +617,138 @@ impl VirtualElm327 {
             } else if reply.payload.len() <= 7 {
                 lines.push(format_hex(&reply.payload, self.spaces));
             } else {
-                // Standard ELM327 ISO-TP multi-frame formatting (ATH0):
-                // First line is 3-hex-digit payload length, followed by "0: ..", "1: .."
-                lines.push(format!("{:03X}", reply.payload.len()));
-                let mut offset = 0usize;
-                let mut line_idx = 0usize;
-                while offset < reply.payload.len() {
-                    let take = if line_idx == 0 {
-                        6.min(reply.payload.len())
-                    } else {
-                        7.min(reply.payload.len() - offset)
-                    };
-                    let chunk = format_hex(&reply.payload[offset..offset + take], self.spaces);
-                    if self.spaces {
-                        lines.push(format!("{:X}: {chunk}", line_idx & 0x0F));
-                    } else {
-                        lines.push(format!("{:X}:{chunk}", line_idx & 0x0F));
-                    }
-                    offset += take;
-                    line_idx += 1;
-                }
+                format_ath0_multiframe(&reply.payload, self.spaces, &mut lines);
             }
         }
         lines.join(eol)
+    }
+
+    fn encode_reply_frames(
+        &self,
+        response_id: CanId,
+        reply_ea: Option<u8>,
+        payload: &[u8],
+    ) -> Vec<String> {
+        let mut frame_lines = Vec::new();
+        if let Some(ea) = reply_ea {
+            for f in encode_ext_addr_frames(ea, payload) {
+                frame_lines.push(self.format_frame_line(response_id, &f));
+            }
+        } else {
+            // Use 0x00 ISO 15765-2 padding on 29-bit CAN so 3rd-party 29-bit DTC parsers
+            // never misinterpret 0x55 fill bytes as a phantom C155555 fault code.
+            let pad = match response_id {
+                CanId::Extended(_) => 0x00,
+                CanId::Standard(_) => 0x55,
+            };
+            let mut tx = IsoTpTx::new(response_id, payload, pad);
+            while let Some(frame) = tx.next_frame() {
+                frame_lines.push(self.format_frame_line(response_id, frame.payload()));
+            }
+        }
+        frame_lines
+    }
+}
+
+enum ManualIsoTpAction {
+    Immediate(String),
+    Dispatch { ea: Option<u8>, payload: Vec<u8> },
+}
+
+fn protocol_description(code: u8) -> &'static str {
+    match code {
+        1 => "AUTO, SAE J1850 PWM",
+        2 => "AUTO, SAE J1850 VPW",
+        3 => "AUTO, ISO 9141-2",
+        4 => "AUTO, ISO 14230-4 (KWP 5BAUD)",
+        5 => "AUTO, ISO 14230-4 (KWP FAST)",
+        6 => "AUTO, ISO 15765-4 (CAN 11/500)",
+        7 => "AUTO, ISO 15765-4 (CAN 29/500)",
+        8 => "AUTO, ISO 15765-4 (CAN 11/250)",
+        9 => "AUTO, ISO 15765-4 (CAN 29/250)",
+        0xA => "AUTO, SAE J1939 (CAN 29/250)",
+        0xB => "AUTO, USER1 CAN (11/125)",
+        0xC => "AUTO, USER2 CAN (11/50)",
+        _ => "AUTO, ISO 15765-4 (CAN 11/500)",
+    }
+}
+
+fn matches_ok_at_prefix(at: &str) -> bool {
+    const OK_PREFIXES: &[&str] = &[
+        "ST", "SW", "TA", "AT", "CF", "CM", "PB", "PP", "BRD", "BRT", "FCSH", "FCSD", "FCSM",
+    ];
+    OK_PREFIXES.iter().any(|p| at.starts_with(p))
+}
+
+fn parse_hex_u8(hex: &str) -> Option<u8> {
+    (hex.len() == 2)
+        .then(|| u8::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+fn parse_can_id(hex: &str, priority_if_6: Option<u8>) -> Option<CanId> {
+    match hex.len() {
+        3 => u16::from_str_radix(hex, 16).ok().and_then(CanId::standard),
+        6 => {
+            let low24 = u32::from_str_radix(hex, 16).ok()?;
+            let prio = priority_if_6.unwrap_or(0x18) & 0x1F;
+            CanId::extended(((prio as u32) << 24) | (low24 & 0x00FF_FFFF))
+        }
+        8 => u32::from_str_radix(hex, 16).ok().and_then(CanId::extended),
+        _ => None,
+    }
+}
+
+fn encode_ext_addr_frames(ea: u8, payload: &[u8]) -> Vec<[u8; 8]> {
+    let mut frames = Vec::new();
+    if payload.len() <= 6 {
+        let mut f = [0x55u8; 8];
+        f[0] = ea;
+        f[1] = payload.len() as u8;
+        f[2..2 + payload.len()].copy_from_slice(payload);
+        frames.push(f);
+        return frames;
+    }
+    let len = payload.len();
+    let mut ff = [0x55u8; 8];
+    ff[0] = ea;
+    ff[1] = 0x10 | (((len >> 8) as u8) & 0x0F);
+    ff[2] = (len & 0xFF) as u8;
+    ff[3..8].copy_from_slice(&payload[..5]);
+    frames.push(ff);
+    let mut off = 5usize;
+    let mut sn = 1u8;
+    while off < len {
+        let take = (len - off).min(6);
+        let mut cf = [0x55u8; 8];
+        cf[0] = ea;
+        cf[1] = 0x20 | (sn & 0x0F);
+        cf[2..2 + take].copy_from_slice(&payload[off..off + take]);
+        frames.push(cf);
+        off += take;
+        sn = sn.wrapping_add(1) & 0x0F;
+    }
+    frames
+}
+
+fn format_ath0_multiframe(payload: &[u8], spaces: bool, lines: &mut Vec<String>) {
+    lines.push(format!("{:03X}", payload.len()));
+    let mut offset = 0usize;
+    let mut line_idx = 0usize;
+    while offset < payload.len() {
+        let take = if line_idx == 0 {
+            6.min(payload.len())
+        } else {
+            7.min(payload.len() - offset)
+        };
+        let chunk = format_hex(&payload[offset..offset + take], spaces);
+        if spaces {
+            lines.push(format!("{:X}: {chunk}", line_idx & 0x0F));
+        } else {
+            lines.push(format!("{:X}:{chunk}", line_idx & 0x0F));
+        }
+        offset += take;
+        line_idx += 1;
     }
 }
 
