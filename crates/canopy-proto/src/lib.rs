@@ -8,6 +8,8 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod async_io;
+pub mod async_isotp;
 pub mod brand;
 pub mod can;
 pub mod dbc;
@@ -17,6 +19,13 @@ pub mod link;
 pub mod obd;
 pub mod uds;
 
+pub use async_io::{
+    AsyncByteStream, AsyncCanBus, AsyncDatagram, AsyncDelay, AsyncIoError, NoopDelay, TimeoutError,
+    WithTimeout, with_timeout,
+};
+#[cfg(feature = "alloc")]
+pub use async_io::{AsyncDiagnosticBus, AsyncUdsTransport};
+pub use async_isotp::{AsyncIsoTp, AsyncIsoTpConfig, AsyncIsoTpError, st_min_to_us};
 pub use brand::Brand;
 pub use can::{CanFrame, CanId};
 pub use dbc::DbcSignalSpec;

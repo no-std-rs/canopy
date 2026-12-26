@@ -6,6 +6,7 @@ version = 4
 name = "canopy-adapters"
 version = "0.1.0"
 dependencies = [
+ "canopy-db",
  "canopy-emu",
  "canopy-proto",
 ]

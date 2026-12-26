@@ -1,3 +1,6 @@
+[dependencies.canopy-db]
+workspace = true
+
 [dependencies.canopy-emu]
 workspace = true
 
