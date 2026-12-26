@@ -128,6 +128,26 @@ impl AsyncDiagnosticBus for AsyncVehicleEmulatorBus {
             .exchange_extended_pdu(CanId::Standard(tx), ext_addr, payload)
             .map(|r| r.payload))
     }
+
+    async fn exchange_extended_pdu_asym(
+        &mut self,
+        tx: u16,
+        _rx: u16,
+        tx_ext: u8,
+        _rx_ext: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.yield_configured_pending().await;
+        self.exchange_count += 1;
+        Ok(self
+            .emu
+            .exchange_extended_pdu(CanId::Standard(tx), tx_ext, payload)
+            .map(|r| r.payload))
+    }
+
+    fn is_no_response_error(&self, err: &Self::Error) -> bool {
+        matches!(err, AsyncEmuError::NoResponse)
+    }
 }
 
 impl AsyncCanBus for AsyncVehicleEmulatorBus {

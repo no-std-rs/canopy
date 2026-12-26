@@ -757,6 +757,29 @@ impl<T: AsyncDatagram + Unpin> AsyncDiagnosticBus for AsyncBleGattElm327<T> {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + 'a {
         self.client.exchange_extended_pdu(tx, rx, ext_addr, payload)
     }
+
+    fn exchange_extended_pdu_asym<'a>(
+        &'a mut self,
+        tx: u16,
+        rx: u16,
+        tx_ext: u8,
+        rx_ext: u8,
+        payload: &'a [u8],
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + 'a {
+        self.client
+            .exchange_extended_pdu_asym(tx, rx, tx_ext, rx_ext, payload)
+    }
+
+    fn set_link_config<'a>(
+        &'a mut self,
+        link: canopy_proto::LinkConfig,
+    ) -> impl Future<Output = Result<(), Self::Error>> + 'a {
+        self.client.set_link_config(link)
+    }
+
+    fn is_no_response_error(&self, err: &Self::Error) -> bool {
+        self.client.is_no_response_error(err)
+    }
 }
 
 // === ATT discovery helpers ===
