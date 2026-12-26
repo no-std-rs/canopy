@@ -14,7 +14,7 @@ description = "Deterministic #![no_std] multi-brand OBD-II / UDS / CAN vehicle a
 keywords = ["obd2", "uds", "emulator", "automotive", "no-std"]
 name = "canopy-emu"
 readme = "../../README.md"
-version = "0.1.0"
+version = "0.2.0"
 
 [package.edition]
 workspace = true

@@ -10,7 +10,7 @@ description = "Zero-allocation #![no_std] OBD-II, UDS, ISO-TP, CAN/CAN-FD, and m
 keywords = ["obd2", "uds", "isotp", "can", "no-std"]
 name = "canopy-proto"
 readme = "../../README.md"
-version = "0.1.0"
+version = "0.2.0"
 
 [package.edition]
 workspace = true

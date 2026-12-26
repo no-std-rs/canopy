@@ -14,7 +14,7 @@ description = "Clean-room #![no_std] read-only vehicle scanner, session snapshot
 keywords = ["obd2", "uds", "automotive", "telemetry", "no-std"]
 name = "canopy-capture"
 readme = "../../README.md"
-version = "0.1.0"
+version = "0.2.0"
 
 [package.edition]
 workspace = true
