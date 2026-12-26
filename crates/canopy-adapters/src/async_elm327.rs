@@ -117,10 +117,19 @@ impl<S> AsyncElm327Client<S> {
 impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
     /// Initialize an ELM327/STN adapter over `stream` into clean ISO 15765-4 CAN mode (`ATSP6`,
     /// `ATH0`, `ATAL`, `ATCAF1`, `ATCFC1`, `ATST96`).
+    ///
+    /// Sends `ATE0` cleanly (and repeats it once if the adapter echoed `"ATE0"` or omitted `"OK"`
+    /// right after `ATZ`) so echo is reliably disabled on real Carista and clone ELM327 adapters.
     pub async fn init(stream: S) -> Result<Self, AsyncElm327Error<S::Error>> {
         let mut client = Self::new_uninitialized(stream);
+        client.send_raw("ATZ").await?;
+        let ate0 = client.send_raw("ATE0").await?;
+        let ate0_upper = ate0.to_ascii_uppercase();
+        if !ate0_upper.contains("OK") || ate0_upper.contains("ATE0") {
+            client.send_raw("ATE0").await?;
+        }
         for cmd in [
-            "ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATAL", "ATCAF1", "ATCFC1", "ATST96",
+            "ATL0", "ATS0", "ATH0", "ATSP6", "ATAL", "ATCAF1", "ATCFC1", "ATST96",
         ] {
             client.send_raw(cmd).await?;
         }
@@ -328,7 +337,7 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
         Ok(())
     }
 
-    /// Exchange one OBD-II / UDS / KWP2000 PDU and return all parsed `ATH0` response PDUs.
+    /// Exchange one OBD-II / UDS / KWP2000 PDU and return all non-echo `ATH0` response PDUs.
     pub async fn exchange_pdu_all(
         &mut self,
         target: CanId,
@@ -338,9 +347,24 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
         self.set_isotp_pair(target, rx).await?;
         let hex = encode_hex_upper(payload);
         let raw = self.send_raw(&hex).await?;
-        let pdus = parse_elm327_ath0_response(&raw);
+        let pdus = parse_elm327_ath0_without_echo(&raw, payload);
         let resp_id = rx.unwrap_or(target);
         Ok(pdus.into_iter().map(|p| (resp_id, p)).collect())
+    }
+
+    /// Exchange one OBD-II / UDS / KWP2000 PDU in `ATH0` mode with echo resilience:
+    /// skips any echoed request PDU, prefers a genuine positive response (`sid + 0x40`) or real
+    /// NRC (`0x7F`), and returns `Err(AsyncElm327Error::NoData)` if only an echo or no data arrived.
+    pub async fn exchange_ath0(
+        &mut self,
+        target: CanId,
+        rx: Option<CanId>,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, AsyncElm327Error<S::Error>> {
+        self.set_isotp_pair(target, rx).await?;
+        let hex = encode_hex_upper(payload);
+        let raw = self.send_raw(&hex).await?;
+        select_elm327_ath0_reply(&raw, payload).ok_or(AsyncElm327Error::NoData)
     }
 
     async fn restore_normal_isotp(&mut self) {
@@ -357,10 +381,11 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
     async fn receive_ext_isotp_reply(
         &mut self,
         rx: u16,
-        ext_addr: u8,
+        tx_ext: u8,
+        rx_ext: u8,
         raw_rx: &str,
     ) -> Result<Option<Vec<u8>>, AsyncElm327Error<S::Error>> {
-        let frames = parse_elm327_ext_frames(raw_rx, rx, ext_addr);
+        let frames = parse_elm327_ext_frames(raw_rx, rx, rx_ext);
         let Some(first) = select_ext_isotp_reply(&frames) else {
             return Ok(None);
         };
@@ -371,10 +396,10 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
             return Ok(None);
         }
         if data.len() < total {
-            let fc = format!("{ext_addr:02X}30000000000000");
+            let fc = format!("{tx_ext:02X}3000{:02X}00000000", self.stmin_ms);
             let raw2 = self.send_raw(&fc).await?;
             let mut expected_seq: u8 = 1;
-            for cf in parse_elm327_ext_frames(&raw2, rx, ext_addr) {
+            for cf in parse_elm327_ext_frames(&raw2, rx, rx_ext) {
                 if cf.len() >= 2 && (cf[1] & 0xF0) == 0x20 {
                     let seq = cf[1] & 0x0F;
                     if seq != expected_seq {
@@ -398,13 +423,15 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
         Ok(Some(data))
     }
 
-    /// Execute an ISO 15765-2 Extended Addressing PDU (e.g. Toyota `0x750 -> 0x758`,
-    /// `ext_addr = 0x40` Main Body / `0xB5` Smart Key) using `ATH1` + `ATCAF0` + `ATCFC0`.
-    pub async fn exchange_extended_isotp(
+    /// Execute an ISO 15765-2 Extended Addressing PDU supporting BOTH symmetric gateways
+    /// (Toyota `0x750:40 -> 0x758:40`, `tx_ext == rx_ext`) and asymmetric gateways
+    /// (BMW `0x6F1:<ec> -> 0x6<ec>:F1`, `tx_ext = ec`, `rx_ext = 0xF1`) using `ATH1` + `ATCAF0` + `ATCFC0`.
+    pub async fn exchange_extended_isotp_asym(
         &mut self,
         tx: u16,
         rx: u16,
-        ext_addr: u8,
+        tx_ext: u8,
+        rx_ext: u8,
         payload: &[u8],
     ) -> Result<Option<Vec<u8>>, AsyncElm327Error<S::Error>> {
         if payload.len() > 4095 {
@@ -421,12 +448,12 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
             self.send_raw(&format!("ATCRA{rx:03X}")).await?;
             self.current_rx_filter = Some(CanId::Standard(rx));
 
-            let tx_frames = encode_ext_isotp_tx_frames(ext_addr, payload);
+            let tx_frames = encode_ext_isotp_tx_frames(tx_ext, payload);
             let raw_rx = if tx_frames.len() == 1 {
                 self.send_raw(&encode_hex_upper(&tx_frames[0])).await?
             } else {
                 let ff_raw = self.send_raw(&encode_hex_upper(&tx_frames[0])).await?;
-                let fc_frames = parse_elm327_ext_frames(&ff_raw, rx, ext_addr);
+                let fc_frames = parse_elm327_ext_frames(&ff_raw, rx, rx_ext);
                 let mut block_size: u8 = match parse_ext_flow_control(&fc_frames) {
                     Some((FlowStatus::ContinueToSend, bs)) => bs,
                     Some((FlowStatus::Overflow, _)) => {
@@ -455,7 +482,7 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
                     sent_in_block = sent_in_block.wrapping_add(1);
                     let has_more = idx + 1 < cf_slice.len();
                     if has_more && block_size != 0 && sent_in_block >= block_size {
-                        let next_fc_frames = parse_elm327_ext_frames(&last_raw, rx, ext_addr);
+                        let next_fc_frames = parse_elm327_ext_frames(&last_raw, rx, rx_ext);
                         match parse_ext_flow_control(&next_fc_frames) {
                             Some((FlowStatus::ContinueToSend, next_bs)) => {
                                 block_size = next_bs;
@@ -473,13 +500,27 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
                 last_raw
             };
 
-            self.receive_ext_isotp_reply(rx, ext_addr, &raw_rx).await
+            self.receive_ext_isotp_reply(rx, tx_ext, rx_ext, &raw_rx)
+                .await
         }
         .await;
 
         // Always restore normal ISO-TP adapter mode even if an intermediate I/O error occurred.
         self.restore_normal_isotp().await;
         result
+    }
+
+    /// Execute a symmetric ISO 15765-2 Extended Addressing PDU (e.g. Toyota `0x750 -> 0x758`,
+    /// `ext_addr = 0x40` Main Body / `0xB5` Smart Key) using `ATH1` + `ATCAF0` + `ATCFC0`.
+    pub async fn exchange_extended_isotp(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        ext_addr: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, AsyncElm327Error<S::Error>> {
+        self.exchange_extended_isotp_asym(tx, rx, ext_addr, ext_addr, payload)
+            .await
     }
 }
 
@@ -492,11 +533,7 @@ impl<S: AsyncByteStream + Unpin> AsyncDiagnosticBus for AsyncElm327Client<S> {
         rx: Option<CanId>,
         payload: &[u8],
     ) -> Result<Vec<u8>, Self::Error> {
-        let mut replies = self.exchange_pdu_all(tx, rx, payload).await?;
-        if replies.is_empty() {
-            return Err(AsyncElm327Error::NoData);
-        }
-        Ok(replies.remove(0).1)
+        self.exchange_ath0(tx, rx, payload).await
     }
 
     fn exchange_extended_pdu<'a>(
@@ -508,6 +545,69 @@ impl<S: AsyncByteStream + Unpin> AsyncDiagnosticBus for AsyncElm327Client<S> {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + 'a {
         self.exchange_extended_isotp(tx, rx, ext_addr, payload)
     }
+
+    fn exchange_extended_pdu_asym<'a>(
+        &'a mut self,
+        tx: u16,
+        rx: u16,
+        tx_ext: u8,
+        rx_ext: u8,
+        payload: &'a [u8],
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + 'a {
+        self.exchange_extended_isotp_asym(tx, rx, tx_ext, rx_ext, payload)
+    }
+
+    fn set_link_config<'a>(
+        &'a mut self,
+        link: LinkConfig,
+    ) -> impl Future<Output = Result<(), Self::Error>> + 'a {
+        self.set_link_config(link)
+    }
+
+    fn is_no_response_error(&self, err: &Self::Error) -> bool {
+        matches!(err, AsyncElm327Error::NoData)
+    }
+}
+
+/// Parse an `ATH0` ELM327 response and strip any echoed PDU equal to `request`.
+pub fn parse_elm327_ath0_without_echo(raw: &str, request: &[u8]) -> Vec<Vec<u8>> {
+    parse_elm327_ath0_response(raw)
+        .into_iter()
+        .filter(|pdu| pdu.as_slice() != request)
+        .collect()
+}
+
+/// Select the best non-echo `ATH0` reply for `request`:
+/// 1. Genuine positive response (`sid + 0x40`)
+/// 2. Real NRC matching the requested SID (`0x7F <sid> <nrc != 0x78>`)
+/// 3. Any other non-pending NRC (`0x7F <any> <nrc != 0x78>`)
+/// 4. First remaining non-echo PDU (if any)
+///
+/// Returns `None` if no non-echo PDU was present (e.g. adapter echoed only the command).
+pub fn select_elm327_ath0_reply(raw: &str, request: &[u8]) -> Option<Vec<u8>> {
+    let pdus = parse_elm327_ath0_without_echo(raw, request);
+    if pdus.is_empty() {
+        return None;
+    }
+    if let Some(&req_sid) = request.first() {
+        let expected_pos = req_sid.wrapping_add(0x40);
+        if let Some(pos) = pdus.iter().find(|p| p.first() == Some(&expected_pos)) {
+            return Some(pos.clone());
+        }
+        if let Some(nrc) = pdus
+            .iter()
+            .find(|p| p.len() >= 3 && p[0] == 0x7F && p[1] == req_sid && p[2] != 0x78)
+        {
+            return Some(nrc.clone());
+        }
+    }
+    if let Some(nrc) = pdus
+        .iter()
+        .find(|p| p.len() >= 3 && p[0] == 0x7F && p[2] != 0x78)
+    {
+        return Some(nrc.clone());
+    }
+    pdus.into_iter().next()
 }
 
 fn parse_ext_flow_control(frames: &[Vec<u8>]) -> Option<(FlowStatus, u8)> {
@@ -536,4 +636,166 @@ fn encode_hex_upper(bytes: &[u8]) -> String {
     }
     // SAFETY: `out` contains exclusively ASCII hex characters.
     String::from_utf8(out).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::VecDeque;
+    use core::{
+        pin::Pin,
+        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+    };
+
+    use super::*;
+
+    fn noop_waker() -> Waker {
+        unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+            RawWaker::new(ptr, &VTABLE)
+        }
+        unsafe fn wake_fn(_ptr: *const ()) {}
+        unsafe fn drop_fn(_ptr: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_fn, wake_fn, wake_fn, drop_fn);
+        unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+    }
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = core::pin::pin!(fut);
+        for _ in 0..10_000 {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+        panic!("future stalled");
+    }
+
+    /// Scripted mock Carista/ELM327 byte stream capturing every transmitted command.
+    struct ScriptedCaristaStream {
+        rx_buf: VecDeque<u8>,
+        cmd_acc: Vec<u8>,
+        sent_cmds: Vec<String>,
+        responder: fn(&str, usize) -> &'static str,
+    }
+
+    impl ScriptedCaristaStream {
+        fn new(responder: fn(&str, usize) -> &'static str) -> Self {
+            Self {
+                rx_buf: VecDeque::new(),
+                cmd_acc: Vec::new(),
+                sent_cmds: Vec::new(),
+                responder,
+            }
+        }
+    }
+
+    impl AsyncByteStream for ScriptedCaristaStream {
+        type Error = core::convert::Infallible;
+
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<Result<usize, Self::Error>> {
+            if self.rx_buf.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let take = buf.len().min(self.rx_buf.len()).min(5);
+            for slot in &mut buf[..take] {
+                *slot = self.rx_buf.pop_front().unwrap();
+            }
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize, Self::Error>> {
+            for &b in buf {
+                if b == b'\r' {
+                    let cmd = String::from_utf8_lossy(&self.cmd_acc).into_owned();
+                    self.cmd_acc.clear();
+                    let count = self.sent_cmds.iter().filter(|c| c.as_str() == cmd).count();
+                    self.sent_cmds.push(cmd.clone());
+                    let reply = (self.responder)(&cmd, count);
+                    self.rx_buf.extend(reply.as_bytes());
+                } else {
+                    self.cmd_acc.push(b);
+                }
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn real_carista_leaf_ze1_echoed_wire_capture_is_parsed_cleanly() {
+        // Real hardware Carista BLE wire capture on Nissan Leaf ZE1 (LBC 0x79B -> 0x7BB, 21 01):
+        const REAL_CAPTURE: &str =
+            "2101\r01B\r0:6101FFFFF060\r1:0289FFFFF157FF\r2:FFD5081B584650\r3:86293899037A00\r\r>";
+        let expected: [u8; 27] = [
+            0x61, 0x01, 0xFF, 0xFF, 0xF0, 0x60, 0x02, 0x89, 0xFF, 0xFF, 0xF1, 0x57, 0xFF, 0xFF,
+            0xD5, 0x08, 0x1B, 0x58, 0x46, 0x50, 0x86, 0x29, 0x38, 0x99, 0x03, 0x7A, 0x00,
+        ];
+
+        assert_eq!(
+            select_elm327_ath0_reply(REAL_CAPTURE, &[0x21, 0x01]).as_deref(),
+            Some(expected.as_slice())
+        );
+
+        let stream = ScriptedCaristaStream::new(|cmd, count| match cmd {
+            "ATZ" => "ATZ\r\rELM327 v1.5\r\r>",
+            // First ATE0 echoes itself (standard ELM327 behavior right after ATZ); second ATE0 confirms clean OK.
+            "ATE0" if count == 0 => "ATE0\rOK\r\r>",
+            "ATE0" => "OK\r\r>",
+            "2101" => REAL_CAPTURE,
+            "2102" => "2102\r\r>", // Echo only -> must become Err(NoData)!
+            "1902FF" => "1902FF\r7F1911\r\r>", // Echo + real NRC 0x11 -> must return [0x7F, 0x19, 0x11]!
+            _ => "OK\r\r>",
+        });
+
+        let mut client = block_on(AsyncElm327Client::init(stream)).unwrap();
+
+        // Verify init sent ATE0 twice because the first ATE0 echoed "ATE0".
+        let ate0_count = client
+            .stream()
+            .sent_cmds
+            .iter()
+            .filter(|c| c.as_str() == "ATE0")
+            .count();
+        assert_eq!(ate0_count, 2);
+
+        // 1. Real Carista Leaf ZE1 capture skips echoed "2101" and returns the 27-byte 61 01 PDU!
+        let pdu = block_on(client.exchange_pdu(
+            CanId::Standard(0x79B),
+            Some(CanId::Standard(0x7BB)),
+            &[0x21, 0x01],
+        ))
+        .unwrap();
+        assert_eq!(pdu.as_slice(), expected.as_slice());
+
+        // 2. Echo-only reply ("2102\r\r>") MUST return Err(AsyncElm327Error::NoData)!
+        let echo_only = block_on(client.exchange_pdu(
+            CanId::Standard(0x79B),
+            Some(CanId::Standard(0x7BB)),
+            &[0x21, 0x02],
+        ));
+        assert_eq!(echo_only, Err(AsyncElm327Error::NoData));
+
+        // 3. Echo + real NRC ("1902FF\r7F1911\r\r>") skips echo and returns the genuine NRC!
+        let nrc = block_on(client.exchange_pdu(
+            CanId::Standard(0x79B),
+            Some(CanId::Standard(0x7BB)),
+            &[0x19, 0x02, 0xFF],
+        ))
+        .unwrap();
+        assert_eq!(nrc, alloc::vec![0x7F, 0x19, 0x11]);
+    }
 }

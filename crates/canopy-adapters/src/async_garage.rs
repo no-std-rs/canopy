@@ -19,9 +19,12 @@ use alloc::{
 use canopy_db::{
     ComfortSettingSpec, ComfortWriteStyle, CustomizeMode, GarageSignalSpec, GarageVehicle,
     SignalRequest, comfort_settings_for, find_toyota_a8_mask, garage_signals_for,
-    lookup_comfort_setting, toyota_a8_supports_bitfield, toyota_expand_for_a8_mask,
+    lookup_comfort_setting, lookup_standard_dtc, toyota_a8_supports_bitfield,
+    toyota_expand_for_a8_mask,
 };
-use canopy_proto::{AsyncDiagnosticBus, CanId, ReadOnlyViolation, check_read_only_uds};
+use canopy_proto::{
+    AsyncDiagnosticBus, CanId, Dtc, DtcStatusMask, ReadOnlyViolation, UdsDtc, check_read_only_uds,
+};
 
 // =============================================================================
 // 1. Async Garage Telemetry Polling (Per-Cycle PDU Deduplication)
@@ -915,5 +918,351 @@ pub async fn apply_comfort_setting<B: AsyncDiagnosticBus>(
                 safety,
             })
         }
+    }
+}
+
+// =============================================================================
+// 3. Async Multi-ECU DTC Scanning (UDS 0x19 0x02 0xFF -> KWP 0x18 0x00 0xFF 0x00)
+// =============================================================================
+
+/// Target ECU descriptor for [`scan_dtcs_async`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DtcScanTarget<'a> {
+    pub name: &'a str,
+    pub tx_id: CanId,
+    pub rx_id: CanId,
+    /// Optional ISO 15765-2 extended address byte (e.g. Toyota `0x750:40`).
+    pub ext_addr: Option<u8>,
+}
+
+impl<'a> DtcScanTarget<'a> {
+    pub const fn normal_11(name: &'a str, tx_id: u16, rx_id: u16) -> Self {
+        Self {
+            name,
+            tx_id: CanId::Standard(tx_id),
+            rx_id: CanId::Standard(rx_id),
+            ext_addr: None,
+        }
+    }
+
+    pub const fn extended_11(name: &'a str, tx_id: u16, rx_id: u16, ext_addr: u8) -> Self {
+        Self {
+            name,
+            tx_id: CanId::Standard(tx_id),
+            rx_id: CanId::Standard(rx_id),
+            ext_addr: Some(ext_addr),
+        }
+    }
+
+    pub const fn normal_29(name: &'a str, tx_id: u32, rx_id: u32) -> Self {
+        Self {
+            name,
+            tx_id: CanId::Extended(tx_id),
+            rx_id: CanId::Extended(rx_id),
+            ext_addr: None,
+        }
+    }
+}
+
+/// Diagnostic protocol that successfully answered the DTC query on an ECU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DtcProtocolUsed {
+    /// ISO 14229 UDS `0x19 0x02 0xFF` (`0x59 0x02`).
+    Uds19,
+    /// ISO 14230-3 KWP2000 `0x18 0x00 0xFF 0x00` (`0x58`).
+    Kwp18,
+}
+
+/// One decoded Diagnostic Trouble Code with SAE J2012 code string and optional description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedDtcEntry {
+    pub dtc: UdsDtc,
+    pub code: String,
+    pub status: DtcStatusMask,
+    pub description: Option<&'static str>,
+}
+
+impl DecodedDtcEntry {
+    fn from_uds_dtc(dtc: UdsDtc) -> Self {
+        let ascii = dtc.base.to_ascii();
+        let code = String::from(core::str::from_utf8(&ascii).unwrap_or("?????"));
+        let description = lookup_standard_dtc(dtc.base);
+        Self {
+            dtc,
+            code,
+            status: dtc.status,
+            description,
+        }
+    }
+}
+
+/// Per-ECU outcome produced by [`scan_dtcs_async`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcuDtcScanResult {
+    pub ecu_name: String,
+    pub tx_id: CanId,
+    pub rx_id: CanId,
+    /// `true` when the ECU responded on the bus (positive reply or valid UDS/KWP NRC).
+    pub online: bool,
+    pub protocol: Option<DtcProtocolUsed>,
+    pub dtcs: Vec<DecodedDtcEntry>,
+    /// Final negative response `(sid, nrc)` when the ECU was online but rejected both UDS and KWP.
+    pub negative_response: Option<(u8, u8)>,
+}
+
+/// Multi-ECU DTC scan report returned by [`scan_dtcs_async`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DtcScanReport {
+    pub ecus: Vec<EcuDtcScanResult>,
+    pub online_ecus: usize,
+    pub total_dtcs: usize,
+}
+
+/// Errors returned by [`scan_dtcs_async`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsyncDtcScanError<E> {
+    ReadOnlyBlocked(ReadOnlyViolation),
+    Transport(E),
+}
+
+async fn exchange_dtc_pdu<B: AsyncDiagnosticBus>(
+    bus: &mut B,
+    target: &DtcScanTarget<'_>,
+    payload: &[u8],
+) -> Result<Option<Vec<u8>>, AsyncDtcScanError<B::Error>> {
+    check_read_only_uds(payload).map_err(AsyncDtcScanError::ReadOnlyBlocked)?;
+    let res = match target.ext_addr {
+        Some(ext) => {
+            let (CanId::Standard(tx), CanId::Standard(rx)) = (target.tx_id, target.rx_id) else {
+                return Ok(None);
+            };
+            bus.exchange_extended_pdu(tx, rx, ext, payload).await
+        }
+        None => bus
+            .exchange_pdu(target.tx_id, Some(target.rx_id), payload)
+            .await
+            .map(Some),
+    };
+    match res {
+        Ok(opt) => Ok(opt),
+        Err(e) if bus.is_no_response_error(&e) => Ok(None),
+        Err(e) => Err(AsyncDtcScanError::Transport(e)),
+    }
+}
+
+/// Asynchronously scan multiple ECUs for DTCs using UDS `0x19 0x02 0xFF` with automatic
+/// KWP2000 `0x18 0x00 0xFF 0x00` fallback on `NRC 0x11` (ServiceNotSupported) or `NRC 0x12`
+/// (SubFunctionNotSupported).
+///
+/// Strictly enforces [`check_read_only_uds`] on every outgoing PDU, treats non-fatal
+/// no-response errors as offline ECUs (`online: false`), and propagates fatal transport errors.
+pub async fn scan_dtcs_async<B: AsyncDiagnosticBus>(
+    bus: &mut B,
+    targets: &[DtcScanTarget<'_>],
+) -> Result<DtcScanReport, AsyncDtcScanError<B::Error>> {
+    const UDS_READ_DTC: &[u8] = &[0x19, 0x02, 0xFF];
+    const KWP_READ_DTC: &[u8] = &[0x18, 0x00, 0xFF, 0x00];
+
+    let mut ecus = Vec::with_capacity(targets.len());
+    let mut online_ecus = 0usize;
+    let mut total_dtcs = 0usize;
+
+    for target in targets {
+        let mut online = false;
+        let mut protocol = None;
+        let mut dtcs = Vec::new();
+        let mut negative_response = None;
+
+        if let Some(resp) = exchange_dtc_pdu(bus, target, UDS_READ_DTC).await? {
+            online = true;
+            if resp.len() >= 3 && resp[0] == 0x59 && resp[1] == 0x02 {
+                protocol = Some(DtcProtocolUsed::Uds19);
+                for chunk in resp[3..].as_chunks::<4>().0 {
+                    let u = UdsDtc::from_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    dtcs.push(DecodedDtcEntry::from_uds_dtc(u));
+                }
+            } else if resp.len() >= 3
+                && resp[0] == 0x7F
+                && resp[1] == 0x19
+                && matches!(resp[2], 0x11 | 0x12)
+            {
+                let uds_nrc = resp[2];
+                match exchange_dtc_pdu(bus, target, KWP_READ_DTC).await? {
+                    Some(kresp) if kresp.len() >= 2 && kresp[0] == 0x58 => {
+                        protocol = Some(DtcProtocolUsed::Kwp18);
+                        for chunk in kresp[2..].as_chunks::<3>().0 {
+                            let u = UdsDtc::new(
+                                Dtc::from_be_bytes(chunk[0], chunk[1]),
+                                0x00,
+                                DtcStatusMask(chunk[2]),
+                            );
+                            dtcs.push(DecodedDtcEntry::from_uds_dtc(u));
+                        }
+                    }
+                    Some(kresp) if kresp.len() >= 3 && kresp[0] == 0x7F => {
+                        negative_response = Some((kresp[1], kresp[2]));
+                    }
+                    _ => {
+                        negative_response = Some((0x19, uds_nrc));
+                    }
+                }
+            } else if resp.len() >= 3 && resp[0] == 0x7F {
+                negative_response = Some((resp[1], resp[2]));
+            }
+        }
+
+        if online {
+            online_ecus += 1;
+        }
+        total_dtcs += dtcs.len();
+        ecus.push(EcuDtcScanResult {
+            ecu_name: String::from(target.name),
+            tx_id: target.tx_id,
+            rx_id: target.rx_id,
+            online,
+            protocol,
+            dtcs,
+            negative_response,
+        });
+    }
+
+    Ok(DtcScanReport {
+        ecus,
+        online_ecus,
+        total_dtcs,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{
+        future::Future,
+        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+    };
+
+    use canopy_emu::{EmulatorMode, build_brand_vehicle};
+    use canopy_proto::Brand;
+
+    use super::*;
+    use crate::async_emu::{AsyncEmuError, AsyncVehicleEmulatorBus};
+
+    fn noop_waker() -> Waker {
+        unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+            RawWaker::new(ptr, &VTABLE)
+        }
+        unsafe fn wake_fn(_ptr: *const ()) {}
+        unsafe fn drop_fn(_ptr: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_fn, wake_fn, wake_fn, drop_fn);
+        unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+    }
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = core::pin::pin!(fut);
+        for _ in 0..20_000 {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+        panic!("future stalled");
+    }
+
+    #[test]
+    fn scan_dtcs_async_multi_ecu_over_emulator_bus_reports_online_offline_and_dtcs() {
+        let emu = build_brand_vehicle(Brand::Jlr).with_mode(EmulatorMode::StrictReadOnly);
+        let mut bus = AsyncVehicleEmulatorBus::new(emu).with_pending_polls(1);
+
+        let targets = [
+            DtcScanTarget::normal_11("ECM", 0x7E0, 0x7E8),
+            DtcScanTarget::normal_11("BCM", 0x726, 0x72E),
+            DtcScanTarget::normal_11("Unfitted-ECU", 0x7A0, 0x7A8),
+        ];
+
+        let report = block_on(scan_dtcs_async(&mut bus, &targets)).unwrap();
+        assert_eq!(report.ecus.len(), 3);
+        assert_eq!(report.online_ecus, 2);
+
+        // ECM is online via UDS 0x19
+        assert!(report.ecus[0].online);
+        assert_eq!(report.ecus[0].protocol, Some(DtcProtocolUsed::Uds19));
+
+        // JLR LR4 BCM has 4 seeded DTCs via UDS 0x19
+        assert!(report.ecus[1].online);
+        assert_eq!(report.ecus[1].protocol, Some(DtcProtocolUsed::Uds19));
+        assert_eq!(report.ecus[1].dtcs.len(), 4);
+        assert!(report.total_dtcs >= 4);
+
+        // Unfitted ECU is marked offline without aborting the scan
+        assert!(!report.ecus[2].online);
+        assert_eq!(report.ecus[2].protocol, None);
+        assert!(report.ecus[2].dtcs.is_empty());
+    }
+
+    #[test]
+    fn scan_dtcs_async_falls_back_to_kwp_18_00_on_nrc_11_and_12() {
+        /// Wrapper around `AsyncVehicleEmulatorBus` that forces UDS 0x19 to reply with NRC 0x11
+        /// on `0x79B` (simulating a KWP-only Nissan LBC) and NRC 0x12 on `0x745` (BCM),
+        /// while forwarding KWP `0x18 0x00 0xFF 0x00` directly to the real Leaf ZE1 emulator!
+        struct KwpFallbackBus {
+            inner: AsyncVehicleEmulatorBus,
+        }
+
+        impl AsyncDiagnosticBus for KwpFallbackBus {
+            type Error = AsyncEmuError;
+
+            async fn exchange_pdu(
+                &mut self,
+                tx: CanId,
+                rx: Option<CanId>,
+                payload: &[u8],
+            ) -> Result<Vec<u8>, Self::Error> {
+                if payload == [0x19, 0x02, 0xFF] {
+                    if tx == CanId::Standard(0x79B) {
+                        return Ok(vec![0x7F, 0x19, 0x11]);
+                    }
+                    if tx == CanId::Standard(0x745) {
+                        return Ok(vec![0x7F, 0x19, 0x12]);
+                    }
+                }
+                self.inner.exchange_pdu(tx, rx, payload).await
+            }
+
+            fn is_no_response_error(&self, err: &Self::Error) -> bool {
+                self.inner.is_no_response_error(err)
+            }
+        }
+
+        let mut emu = build_brand_vehicle(Brand::Nissan).with_mode(EmulatorMode::StrictReadOnly);
+        // Inject a known DTC into Leaf ZE1 LBC (0x79B -> 0x7BB) and BCM (0x745 -> 0x765)
+        let p31e7 = UdsDtc::new(Dtc::parse("P31E7").unwrap(), 0x00, DtcStatusMask(0x09));
+        let b2562 = UdsDtc::new(Dtc::parse("B2562").unwrap(), 0x00, DtcStatusMask(0x08));
+        assert!(emu.inject_dtc("LBC", p31e7));
+        assert!(emu.inject_dtc("BCM", b2562));
+
+        let mut bus = KwpFallbackBus {
+            inner: AsyncVehicleEmulatorBus::new(emu).with_pending_polls(1),
+        };
+        let targets = [
+            DtcScanTarget::normal_11("LBC", 0x79B, 0x7BB),
+            DtcScanTarget::normal_11("BCM", 0x745, 0x765),
+            DtcScanTarget::normal_11("Offline", 0x7F0, 0x7F8),
+        ];
+
+        let report = block_on(scan_dtcs_async(&mut bus, &targets)).unwrap();
+        assert_eq!(report.online_ecus, 2);
+
+        // LBC fell back on NRC 0x11 -> KWP 0x18 0x00 0xFF 0x00
+        assert!(report.ecus[0].online);
+        assert_eq!(report.ecus[0].protocol, Some(DtcProtocolUsed::Kwp18));
+        assert!(report.ecus[0].dtcs.iter().any(|d| d.code == "P31E7"));
+
+        // BCM fell back on NRC 0x12 -> KWP 0x18 0x00 0xFF 0x00
+        assert!(report.ecus[1].online);
+        assert_eq!(report.ecus[1].protocol, Some(DtcProtocolUsed::Kwp18));
+        assert!(report.ecus[1].dtcs.iter().any(|d| d.code == "B2562"));
+
+        // Offline ECU gracefully reported as offline
+        assert!(!report.ecus[2].online);
     }
 }

@@ -16,6 +16,8 @@ use core::{
 use crate::can::CanFrame;
 #[cfg(feature = "alloc")]
 use crate::can::CanId;
+#[cfg(feature = "alloc")]
+use crate::link::LinkConfig;
 
 /// Error returned by higher-level [`AsyncByteStream`] convenience operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +399,46 @@ pub trait AsyncDiagnosticBus {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + 'a {
         core::future::ready(Ok(None))
     }
+
+    /// Optional asymmetric ISO 15765-2 Extended Addressing exchange (e.g. BMW `0x6F1:<ec> ->
+    /// 0x6<ec>:F1` where `tx_ext != rx_ext`, or Toyota symmetric `tx_ext == rx_ext`).
+    ///
+    /// Defaults to calling [`Self::exchange_extended_pdu`] when `tx_ext == rx_ext`, otherwise `Ok(None)`.
+    fn exchange_extended_pdu_asym<'a>(
+        &'a mut self,
+        tx: u16,
+        rx: u16,
+        tx_ext: u8,
+        rx_ext: u8,
+        payload: &'a [u8],
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + 'a {
+        async move {
+            if tx_ext == rx_ext {
+                self.exchange_extended_pdu(tx, rx, tx_ext, payload).await
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    /// Optionally switch physical bus / link protocol (HS-CAN, MS-CAN 125k, SW-CAN 33.3k, 29-bit).
+    ///
+    /// Single-bus transports inherit the default no-op `Ok(())`.
+    fn set_link_config<'a>(
+        &'a mut self,
+        _link: LinkConfig,
+    ) -> impl Future<Output = Result<(), Self::Error>> + 'a {
+        core::future::ready(Ok(()))
+    }
+
+    /// Returns `true` when `err` indicates that no ECU replied (e.g. ELM327 `NO DATA`,
+    /// ISO-TP RX timeout, or DoIP diagnostic NACK) rather than a fatal transport disconnect.
+    ///
+    /// High-level multi-ECU scanners use this to fall back across protocols or mark an ECU
+    /// offline without aborting the entire vehicle scan.
+    fn is_no_response_error(&self, _err: &Self::Error) -> bool {
+        false
+    }
 }
 
 /// Alias for [`AsyncDiagnosticBus`] for callers preferring UDS transport terminology.
@@ -424,5 +466,27 @@ impl<T: AsyncDiagnosticBus + ?Sized> AsyncDiagnosticBus for &mut T {
         payload: &'a [u8],
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + 'a {
         (**self).exchange_extended_pdu(tx, rx, ext_addr, payload)
+    }
+
+    fn exchange_extended_pdu_asym<'a>(
+        &'a mut self,
+        tx: u16,
+        rx: u16,
+        tx_ext: u8,
+        rx_ext: u8,
+        payload: &'a [u8],
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + 'a {
+        (**self).exchange_extended_pdu_asym(tx, rx, tx_ext, rx_ext, payload)
+    }
+
+    fn set_link_config<'a>(
+        &'a mut self,
+        link: LinkConfig,
+    ) -> impl Future<Output = Result<(), Self::Error>> + 'a {
+        (**self).set_link_config(link)
+    }
+
+    fn is_no_response_error(&self, err: &Self::Error) -> bool {
+        (**self).is_no_response_error(err)
     }
 }
