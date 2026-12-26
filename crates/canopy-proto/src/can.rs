@@ -39,6 +39,18 @@ impl CanId {
     pub const fn is_extended(self) -> bool {
         matches!(self, Self::Extended(_))
     }
+
+    /// Split into ELM327 / STN2120 TX header components `(optional_atcp_priority, header_value)`.
+    ///
+    /// - 11-bit standard CAN: `(None, id11)` -> send `ATSH{id11:03X}`.
+    /// - 29-bit extended CAN: `(Some((id >> 24) & 0x1F), id & 0x00FF_FFFF)` -> real ELM327/STN
+    ///   adapters reject 8-hex `ATSH` and require `ATCP{prio:02X}` followed by 6-hex `ATSH{low24:06X}`.
+    pub const fn elm327_tx_header_parts(self) -> (Option<u8>, u32) {
+        match self {
+            Self::Standard(id) => (None, id as u32),
+            Self::Extended(id) => (Some(((id >> 24) & 0x1F) as u8), id & 0x00FF_FFFF),
+        }
+    }
 }
 
 /// Fixed-capacity CAN / CAN-FD frame (up to 64 data bytes, zero heap allocation).

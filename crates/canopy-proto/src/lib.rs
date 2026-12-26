@@ -22,8 +22,10 @@ pub use can::{CanFrame, CanId};
 pub use dbc::DbcSignalSpec;
 pub use dtc::{Dtc, DtcCategory, DtcStatusMask, UdsDtc};
 pub use isotp::{FlowStatus, IsoTpError, IsoTpRx, IsoTpTx};
-pub use link::{CanBitrate, CanPhy, LinkConfig, LinkProtocol, ObdPins};
+pub use link::{AddressingMode, CanBitrate, CanPhy, EcuAddress, LinkConfig, LinkProtocol, ObdPins};
 pub use obd::{ObdMode, ObdReadRequest, PidValue};
 pub use uds::{
-    NegativeResponseCode, ReadOnlyViolation, UdsReadRequest, UdsService, check_read_only_uds,
+    NegativeResponseCode, ReadOnlyViolation, UdsReadRequest, UdsResponse, UdsService,
+    check_read_only_uds, is_functional_suppressible_nrc, is_response_pending,
+    is_session_timeout_nrc, parse_uds_response, sanitize_ascii_ident,
 };

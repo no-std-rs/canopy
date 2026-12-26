@@ -197,4 +197,207 @@ impl LinkConfig {
         p2_timeout_ms: 50,
         p2_star_timeout_ms: 5_000,
     };
+
+    /// 250 kbps 11-bit HS-CAN (older CAN vehicles / some heavy-duty).
+    pub const HS_CAN_250K: Self = Self {
+        protocol: LinkProtocol::Iso15765Can11,
+        phy: CanPhy::HighSpeedDualWire,
+        bitrate: CanBitrate::Bps250k,
+        pins: ObdPins::HS_CAN,
+        p2_timeout_ms: 50,
+        p2_star_timeout_ms: 5_000,
+    };
+
+    /// 250 kbps 29-bit extended CAN (J1939 / heavy-duty / older 29-bit).
+    pub const EXT_CAN_250K: Self = Self {
+        protocol: LinkProtocol::Iso15765Can29,
+        phy: CanPhy::HighSpeedDualWire,
+        bitrate: CanBitrate::Bps250k,
+        pins: ObdPins::HS_CAN,
+        p2_timeout_ms: 50,
+        p2_star_timeout_ms: 5_000,
+    };
+
+    /// GM Single-Wire CAN (GMLAN, 33.3 kbps on pin 1).
+    pub const SW_CAN_33K3: Self = Self {
+        protocol: LinkProtocol::GmSwCan,
+        phy: CanPhy::SingleWire,
+        bitrate: CanBitrate::Bps33k3,
+        pins: ObdPins::SW_CAN_1,
+        p2_timeout_ms: 100,
+        p2_star_timeout_ms: 5_000,
+    };
+
+    /// KWP2000 fast-init over K-line (ISO 14230-4, pin 7).
+    pub const KWP2000_FAST: Self = Self {
+        protocol: LinkProtocol::Kwp2000Fast,
+        phy: CanPhy::HighSpeedDualWire,
+        bitrate: CanBitrate::Bps500k,
+        pins: ObdPins::K_LINE,
+        p2_timeout_ms: 50,
+        p2_star_timeout_ms: 5_000,
+    };
+
+    /// Standard ELM327 `ATSP` protocol selection command for this link, if natively supported.
+    pub const fn elm327_protocol_cmd(self) -> Option<&'static str> {
+        match (self.protocol, self.bitrate) {
+            (
+                LinkProtocol::Iso15765Can11 | LinkProtocol::BmwCan | LinkProtocol::CanFd,
+                CanBitrate::Bps500k | CanBitrate::Fd500k2M | CanBitrate::Fd500k5M,
+            ) => Some("ATSP6"),
+            (LinkProtocol::Iso15765Can29, CanBitrate::Bps500k) => Some("ATSP7"),
+            (LinkProtocol::Iso15765Can11, CanBitrate::Bps250k) => Some("ATSP8"),
+            (LinkProtocol::Iso15765Can29 | LinkProtocol::J1939, CanBitrate::Bps250k) => {
+                Some("ATSP9")
+            }
+            (LinkProtocol::J1850Pwm, _) => Some("ATSP1"),
+            (LinkProtocol::J1850Vpw, _) => Some("ATSP2"),
+            (LinkProtocol::Iso9141, _) => Some("ATSP3"),
+            (LinkProtocol::Kwp2000Slow, _) => Some("ATSP4"),
+            (LinkProtocol::Kwp2000Fast, _) => Some("ATSP5"),
+            _ => None,
+        }
+    }
+
+    /// STN2120 / OBDLink `STP` protocol command for multi-bus switching (HS-CAN, MS-CAN 125k, SW-CAN 33.3k, CAN-FD).
+    ///
+    /// Matches the STN2120 datasheet:
+    /// - `STP33`/`34`/`35`/`36`: HS-CAN ISO 15765 (500k/250k, 11/29-bit, pins 6/14)
+    /// - `STP53`: MS-CAN ISO 15765 11-bit 125k (Ford/JLR/Mazda/Volvo, pins 3/11)
+    /// - `STP63`: SW-CAN ISO 15765 11-bit 33.3k (GM GMLAN, pin 1)
+    /// - `STP73`: CAN-FD ISO 15765 11-bit (pins 6/14)
+    pub const fn stn_protocol_cmd(self) -> Option<&'static str> {
+        match (self.protocol, self.bitrate, self.pins.high_or_k) {
+            (LinkProtocol::Iso15765Can11, CanBitrate::Bps125k, 3) => Some("STP53"),
+            (LinkProtocol::GmSwCan, CanBitrate::Bps33k3, 1) => Some("STP63"),
+            (LinkProtocol::CanFd, _, 6) => Some("STP73"),
+            (LinkProtocol::Iso15765Can11 | LinkProtocol::BmwCan, CanBitrate::Bps500k, 6) => {
+                Some("STP33")
+            }
+            (LinkProtocol::Iso15765Can29, CanBitrate::Bps500k, 6) => Some("STP34"),
+            (LinkProtocol::Iso15765Can11, CanBitrate::Bps250k, 6) => Some("STP35"),
+            (LinkProtocol::Iso15765Can29, CanBitrate::Bps250k, 6) => Some("STP36"),
+            _ => None,
+        }
+    }
+}
+
+/// ISO 15765-2 addressing mode for an ECU channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AddressingMode {
+    /// Normal 11-bit or 29-bit ISO-TP addressing (no extra address byte inside CAN data[0]).
+    Normal,
+    /// ISO 15765-2 Extended Addressing (`data[0]` carries a 1-byte target/source address).
+    ///
+    /// Covers both symmetric gateways (Toyota `0x750 -> 0x758`, `tx_ext == rx_ext`, e.g. `0x40`/`0xB5`)
+    /// and asymmetric gateways (BMW `0x6F1 -> 0x6<ec>`, `tx_ext = ec`, `rx_ext = 0xF1`).
+    Extended { tx_ext: u8, rx_ext: u8 },
+}
+
+impl AddressingMode {
+    /// Symmetric ISO 15765-2 extended addressing where TX and RX share `ext` (e.g. Toyota `0x750`).
+    pub const fn extended_symmetric(ext: u8) -> Self {
+        Self::Extended {
+            tx_ext: ext,
+            rx_ext: ext,
+        }
+    }
+
+    /// BMW asymmetric gateway extended addressing (`tx_ext = target_ec`, `rx_ext = 0xF1`).
+    pub const fn bmw_gateway(target_ec: u8) -> Self {
+        Self::Extended {
+            tx_ext: target_ec,
+            rx_ext: 0xF1,
+        }
+    }
+}
+
+/// Complete, self-contained wire address for a single ECU (CAN IDs, ISO-TP addressing, and physical bus).
+///
+/// Consumers pass `EcuAddress` to transport/protocol APIs so they never have to track
+/// per-brand quirks like 29-bit `ATCP` headers, MS-CAN bus switching, Toyota `0x750` extended
+/// framing, or BMW asymmetric `0x6F1:<ec> -> 0x6<ec>:F1` replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EcuAddress {
+    pub tx_id: crate::CanId,
+    pub rx_id: crate::CanId,
+    pub addressing: AddressingMode,
+    pub link: LinkConfig,
+}
+
+impl EcuAddress {
+    /// Standard 11-bit HS-CAN (500 kbps) ECU address.
+    pub const fn normal_11(tx: u16, rx: u16) -> Self {
+        Self {
+            tx_id: crate::CanId::Standard(tx),
+            rx_id: crate::CanId::Standard(rx),
+            addressing: AddressingMode::Normal,
+            link: LinkConfig::STANDARD_HS_CAN_500K,
+        }
+    }
+
+    /// Standard 29-bit extended HS-CAN (500 kbps) ECU address (e.g. Honda, JLR 29-bit).
+    pub const fn normal_29(tx: u32, rx: u32) -> Self {
+        Self {
+            tx_id: crate::CanId::Extended(tx),
+            rx_id: crate::CanId::Extended(rx),
+            addressing: AddressingMode::Normal,
+            link: LinkConfig::EXT_CAN_500K,
+        }
+    }
+
+    /// Toyota / Lexus symmetric extended-addressing gateway ECU (e.g. `0x750 -> 0x758`, `ext = 0x40` / `0xB5`).
+    pub const fn toyota_gateway(tx: u16, rx: u16, ext: u8) -> Self {
+        Self {
+            tx_id: crate::CanId::Standard(tx),
+            rx_id: crate::CanId::Standard(rx),
+            addressing: AddressingMode::extended_symmetric(ext),
+            link: LinkConfig::STANDARD_HS_CAN_500K,
+        }
+    }
+
+    /// BMW asymmetric gateway ECU (`tx = 0x6F1`, `rx = 0x600 | target_ec`, `tx_ext = target_ec`, `rx_ext = 0xF1`).
+    pub const fn bmw_gateway(target_ec: u8) -> Self {
+        Self {
+            tx_id: crate::CanId::Standard(0x6F1),
+            rx_id: crate::CanId::Standard(0x600 | (target_ec as u16)),
+            addressing: AddressingMode::bmw_gateway(target_ec),
+            link: LinkConfig {
+                protocol: LinkProtocol::BmwCan,
+                ..LinkConfig::STANDARD_HS_CAN_500K
+            },
+        }
+    }
+
+    /// Override the physical bus / link configuration (e.g. `LinkConfig::MS_CAN_125K` for JLR/Ford MS-CAN).
+    pub const fn with_link(mut self, link: LinkConfig) -> Self {
+        self.link = link;
+        self
+    }
+
+    /// Construct from arbitrary CAN IDs and optional `(ext_addr, resp_ext_addr)` pair.
+    pub const fn from_parts(
+        tx_id: crate::CanId,
+        rx_id: crate::CanId,
+        ext_addr: Option<u8>,
+        resp_ext_addr: Option<u8>,
+        link: LinkConfig,
+    ) -> Self {
+        let addressing = match ext_addr {
+            Some(tx_ext) => AddressingMode::Extended {
+                tx_ext,
+                rx_ext: match resp_ext_addr {
+                    Some(r) => r,
+                    None => tx_ext,
+                },
+            },
+            None => AddressingMode::Normal,
+        };
+        Self {
+            tx_id,
+            rx_id,
+            addressing,
+            link,
+        }
+    }
 }

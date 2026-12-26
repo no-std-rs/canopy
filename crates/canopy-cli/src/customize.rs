@@ -25,26 +25,18 @@ use std::{
 };
 
 use canopy_adapters::{SerialElm327Bus, TcpElm327Bus};
+pub use canopy_capture::DiagnosticBus as DiagBus;
+use canopy_capture::{
+    exchange_with_session_retry, toyota_a8_read_expanded, toyota_a8_read_table,
+    toyota_a8_write_expanded,
+};
 use canopy_db::{
     ComfortSettingSpec, CustomizeMode, FeatureOptionSpec, GarageVehicle, OptionStorage,
     comfort_settings_for, find_toyota_a8_mask, lookup_comfort_setting, options_for_brand,
-    toyota_a8_supports_bitfield, toyota_expand_for_a8_mask,
+    toyota_a8_supports_bitfield,
 };
 use canopy_emu::{EmulatorMode, VehicleEmulator, build_brand_vehicle};
-use canopy_proto::{Brand, CanId, LinkProtocol};
-
-/// Minimal diagnostic transport trait supporting both read and gated write exchanges.
-pub trait DiagBus {
-    fn set_isotp_pair(&mut self, tx: CanId, rx: Option<CanId>) -> Result<(), String>;
-    fn exchange(&mut self, target: CanId, payload: &[u8]) -> Result<Vec<(CanId, Vec<u8>)>, String>;
-    fn exchange_extended(
-        &mut self,
-        tx: u16,
-        rx: u16,
-        ext_addr: u8,
-        payload: &[u8],
-    ) -> Result<Option<Vec<u8>>, String>;
-}
+use canopy_proto::{Brand, CanId, EcuAddress, LinkConfig, LinkProtocol, NegativeResponseCode};
 
 struct EmuDiagBus(VehicleEmulator);
 
@@ -64,14 +56,14 @@ impl DiagBus for EmuDiagBus {
     fn exchange_extended(
         &mut self,
         tx: u16,
-        rx: u16,
-        ext_addr: u8,
+        _rx: u16,
+        tx_ext: u8,
+        _rx_ext: u8,
         payload: &[u8],
     ) -> Result<Option<Vec<u8>>, String> {
-        let _ = rx;
         Ok(self
             .0
-            .exchange_extended_pdu(CanId::Standard(tx), ext_addr, payload)
+            .exchange_extended_pdu(CanId::Standard(tx), tx_ext, payload)
             .map(|r| r.payload))
     }
 }
@@ -79,6 +71,10 @@ impl DiagBus for EmuDiagBus {
 struct TcpDiagBus(TcpElm327Bus);
 
 impl DiagBus for TcpDiagBus {
+    fn set_link_config(&mut self, link: LinkConfig) -> Result<(), String> {
+        self.0.set_link_config(link)
+    }
+
     fn set_isotp_pair(&mut self, tx: CanId, rx: Option<CanId>) -> Result<(), String> {
         self.0.set_isotp_pair(tx, rx)
     }
@@ -91,16 +87,22 @@ impl DiagBus for TcpDiagBus {
         &mut self,
         tx: u16,
         rx: u16,
-        ext_addr: u8,
+        tx_ext: u8,
+        rx_ext: u8,
         payload: &[u8],
     ) -> Result<Option<Vec<u8>>, String> {
-        self.0.exchange_extended_isotp(tx, rx, ext_addr, payload)
+        self.0
+            .exchange_extended_isotp_asym(tx, rx, tx_ext, rx_ext, payload)
     }
 }
 
 struct SerialDiagBus(SerialElm327Bus);
 
 impl DiagBus for SerialDiagBus {
+    fn set_link_config(&mut self, link: LinkConfig) -> Result<(), String> {
+        self.0.set_link_config(link)
+    }
+
     fn set_isotp_pair(&mut self, tx: CanId, rx: Option<CanId>) -> Result<(), String> {
         self.0.set_isotp_pair(tx, rx)
     }
@@ -113,10 +115,12 @@ impl DiagBus for SerialDiagBus {
         &mut self,
         tx: u16,
         rx: u16,
-        ext_addr: u8,
+        tx_ext: u8,
+        rx_ext: u8,
         payload: &[u8],
     ) -> Result<Option<Vec<u8>>, String> {
-        self.0.exchange_extended_isotp(tx, rx, ext_addr, payload)
+        self.0
+            .exchange_extended_isotp_asym(tx, rx, tx_ext, rx_ext, payload)
     }
 }
 
@@ -825,19 +829,7 @@ pub fn read_generic_backup_entries(path: &Path) -> Result<Vec<GenericBackupEntry
 }
 
 fn nrc_name(code: u8) -> &'static str {
-    match code {
-        0x11 => "ServiceNotSupported",
-        0x12 => "SubFunctionNotSupported",
-        0x13 => "IncorrectMessageLengthOrInvalidFormat",
-        0x22 => "ConditionsNotCorrect",
-        0x24 => "RequestSequenceError",
-        0x31 => "RequestOutOfRange (unsupported on this ECU variant)",
-        0x33 => "SecurityAccessDenied",
-        0x78 => "ResponsePending",
-        0x7E => "SubFunctionNotSupportedInActiveSession",
-        0x7F => "ServiceNotSupportedInActiveSession",
-        _ => "NegativeResponse",
-    }
+    NegativeResponseCode::from_byte(code).map_or("NegativeResponse", NegativeResponseCode::name)
 }
 
 /// Read all distinct `(tx_id, rx_id, read_lid)` blocks referenced by `vehicle`'s catalog.
@@ -937,23 +929,12 @@ pub fn execute_comfort_writes(
             frames.push(commit);
         }
 
+        let ecu_addr = EcuAddress::normal_11(spec.tx_id, spec.rx_id);
         let mut ok = true;
         let mut status = format!("OK (7B {:02X})", spec.write_lid);
         for frame in frames {
-            let mut resp = exchange_one(bus, spec.tx_id, spec.rx_id, &frame)?;
-            // If a slow transport caused KWP P3 session timeout (NRC 0x7F), re-open session once and retry
-            if resp
-                .as_ref()
-                .is_some_and(|r| r.len() >= 3 && r[0] == 0x7F && r[2] == 0x7F)
-            {
-                let _ = exchange_one(
-                    bus,
-                    spec.tx_id,
-                    spec.rx_id,
-                    &[0x10, spec.session_subfunction],
-                );
-                resp = exchange_one(bus, spec.tx_id, spec.rx_id, &frame)?;
-            }
+            let resp =
+                exchange_with_session_retry(bus, &ecu_addr, spec.session_subfunction, &frame)?;
             match resp {
                 Some(r) if r.len() >= 2 && r[0] == 0x7B && r[1] == frame[1] => {}
                 Some(r) if r.len() >= 3 && r[0] == 0x7F => {
@@ -1233,16 +1214,10 @@ pub fn execute_brand_option_writes(
     Ok((safety, outcomes))
 }
 
-fn exchange_maybe_ext(
-    bus: &mut dyn DiagBus,
-    tx: u16,
-    rx: u16,
-    ext_addr: Option<u8>,
-    req: &[u8],
-) -> Result<Option<Vec<u8>>, String> {
-    match ext_addr {
-        Some(ext) => bus.exchange_extended(tx, rx, ext, req),
-        None => exchange_one(bus, tx, rx, req),
+fn spec_ecu_address(spec: &ComfortSettingSpec) -> EcuAddress {
+    match spec.ext_addr {
+        Some(ext) => EcuAddress::toyota_gateway(spec.tx_id, spec.rx_id, ext),
+        None => EcuAddress::normal_11(spec.tx_id, spec.rx_id),
     }
 }
 
@@ -1257,40 +1232,23 @@ fn read_toyota_a803_and_blocks(
     let mut expanded_cache: BTreeMap<(u16, Option<u8>, u8), Vec<u8>> = BTreeMap::new();
     for spec in comfort_settings_for(vehicle) {
         let Some(rd) = spec.read else { continue };
+        let addr = spec_ecu_address(spec);
         let ecu_key = (spec.tx_id, spec.ext_addr);
         if let std::collections::btree_map::Entry::Vacant(e) = a8_cache.entry(ecu_key)
-            && let Ok(Some(resp)) =
-                exchange_maybe_ext(bus, spec.tx_id, spec.rx_id, spec.ext_addr, &[0xA8, 0x03])
-            && resp.len() >= 2
-            && resp[0] == 0xE8
-            && resp[1] == 0x03
+            && let Ok(tbl) = toyota_a8_read_table(bus, &addr)
         {
-            e.insert(resp);
+            e.insert(tbl);
         }
         let block_key = (spec.tx_id, spec.ext_addr, rd.read_lid);
         if let std::collections::btree_map::Entry::Vacant(e) = expanded_cache.entry(block_key)
-            && let Ok(Some(resp)) = exchange_maybe_ext(
+            && let Ok(exp) = toyota_a8_read_expanded(
                 bus,
-                spec.tx_id,
-                spec.rx_id,
-                spec.ext_addr,
-                &[0x21, rd.read_lid],
+                &addr,
+                rd.read_lid,
+                a8_cache.get(&ecu_key).map(Vec::as_slice),
             )
-            && resp.len() >= 2
-            && resp[0] == 0x61
-            && resp[1] == rd.read_lid
         {
-            let wire = &resp[2..];
-            if let Some(a8_pdu) = a8_cache.get(&ecu_key)
-                && let Some(mask) = find_toyota_a8_mask(a8_pdu, rd.read_lid)
-            {
-                let mut exp = vec![0u8; mask.len()];
-                if toyota_expand_for_a8_mask(wire, mask, &mut exp).is_some() {
-                    e.insert(exp);
-                    continue;
-                }
-            }
-            e.insert(wire.to_vec());
+            e.insert(exp);
         }
     }
     (a8_cache, expanded_cache)
@@ -1402,7 +1360,10 @@ pub fn execute_toyota_a8_writes(
                 target_slug: mode.slug.to_string(),
                 before_slug,
                 after_slug: None,
-                status: format!("Could not read 21 {:02X} from {}", rd.read_lid, spec.ecu_name),
+                status: format!(
+                    "Could not read 21 {:02X} from {}",
+                    rd.read_lid, spec.ecu_name
+                ),
                 ok: false,
             });
             continue;
@@ -1414,59 +1375,33 @@ pub fn execute_toyota_a8_writes(
         wpdu.push(spec.write_lid);
         wpdu.extend_from_slice(&expanded);
 
-        let resp = exchange_maybe_ext(bus, spec.tx_id, spec.rx_id, spec.ext_addr, &wpdu)?;
-        let (ok, mut status) = match resp {
-            Some(r) if r.len() >= 2 && r[0] == 0x7B && r[1] == spec.write_lid => {
-                expanded_cache.insert(bkey, expanded.clone());
-                (true, format!("OK (7B {:02X})", spec.write_lid))
-            }
-            Some(r) if r.len() >= 3 && r[0] == 0x7F => {
-                let nrc = r[2];
-                (false, format!("NRC 0x{nrc:02X} ({})", nrc_name(nrc)))
-            }
-            Some(r) => (false, format!("Unexpected reply {}", bytes_to_hex(&r))),
-            None => (false, "No response (timeout)".to_string()),
-        };
-
-        // Read back and verify against expanded A8 03 mask
-        let after_slug = if ok {
-            if let Ok(Some(rb)) = exchange_maybe_ext(
-                bus,
-                spec.tx_id,
-                spec.rx_id,
-                spec.ext_addr,
-                &[0x21, rd.read_lid],
-            ) && rb.len() >= 2
-                && rb[0] == 0x61
-                && rb[1] == rd.read_lid
-            {
-                let wire = &rb[2..];
-                let verified_exp = if let Some(a8_pdu) = a8_cache.get(&(spec.tx_id, spec.ext_addr))
-                    && let Some(mask) = find_toyota_a8_mask(a8_pdu, rd.read_lid)
-                {
-                    let mut v = vec![0u8; mask.len()];
-                    let _ = toyota_expand_for_a8_mask(wire, mask, &mut v);
-                    v
-                } else {
-                    wire.to_vec()
-                };
-                expanded_cache.insert(bkey, verified_exp.clone());
-                let decoded = spec
-                    .decode_mode(&verified_exp)
-                    .map(|m| m.slug.to_string())
-                    .or_else(|| spec.decode_raw(&verified_exp).map(|r| format!("0x{r:02X}")));
-                if decoded.as_deref() == Some(mode.slug) {
-                    status = format!("OK (verified 21 {:02X} = {})", rd.read_lid, mode.slug);
-                } else if let Some(ref got) = decoded {
-                    status = format!("ACK 7B {:02X} (readback={got})", spec.write_lid);
+        let addr = spec_ecu_address(spec);
+        let a8_tbl = a8_cache.get(&(spec.tx_id, spec.ext_addr)).map(Vec::as_slice);
+        let (ok, status, after_slug) =
+            match toyota_a8_write_expanded(bus, &addr, spec.write_lid, &expanded, a8_tbl) {
+                Ok(rb_opt) => {
+                    expanded_cache.insert(bkey, expanded.clone());
+                    let mut st = format!("OK (7B {:02X})", spec.write_lid);
+                    let decoded = rb_opt.and_then(|verified_exp| {
+                        expanded_cache.insert(bkey, verified_exp.clone());
+                        let d = spec
+                            .decode_mode(&verified_exp)
+                            .map(|m| m.slug.to_string())
+                            .or_else(|| {
+                                spec.decode_raw(&verified_exp)
+                                    .map(|r| format!("0x{r:02X}"))
+                            });
+                        if d.as_deref() == Some(mode.slug) {
+                            st = format!("OK (verified 21 {:02X} = {})", rd.read_lid, mode.slug);
+                        } else if let Some(ref got) = d {
+                            st = format!("ACK 7B {:02X} (readback={got})", spec.write_lid);
+                        }
+                        d
+                    });
+                    (true, st, decoded)
                 }
-                decoded
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+                Err(err) => (false, err, None),
+            };
 
         outcomes.push(WriteOutcome {
             ecu_name: spec.ecu_name.to_string(),
@@ -1506,7 +1441,7 @@ pub fn execute_raw_writes(
                 Some(CanId::Standard(r)) => r,
                 _ => tx11.wrapping_add(8),
             };
-            bus.exchange_extended(tx11, rx11, ext, req)
+            bus.exchange_extended(tx11, rx11, ext, ext, req)
         } else {
             exchange_one_id(bus, ecu_tx, ecu_rx, req)
         }
@@ -3126,10 +3061,8 @@ mod tests {
     #[test]
     fn prius_plus_a8_customize_write_verify_and_restore_roundtrip() {
         let mut bus = brand_emu_bus(Brand::Toyota);
-        let tmp = std::env::temp_dir().join(format!(
-            "canopy-prius-plus-a8-{}.json",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("canopy-prius-plus-a8-{}.json", std::process::id()));
         let keys = [
             ("passenger-seatbelt-beep", "off"), // 7C0 3B A7 20
             ("interior-light-timer", "15s"),    // 750:40 3B 12 38 60 00 00
@@ -3176,7 +3109,7 @@ mod tests {
         let entries = read_generic_backup_entries(&tmp).unwrap();
         assert_eq!(entries.len(), 5);
         let short_bad = bus
-            .exchange_extended(0x750, 0x758, 0x40, &[0x3B, 0x12, 0x38, 0x60])
+            .exchange_extended(0x750, 0x758, 0x40, 0x40, &[0x3B, 0x12, 0x38, 0x60])
             .unwrap()
             .unwrap();
         assert_eq!(short_bad, vec![0x7F, 0x3B, 0x12]);

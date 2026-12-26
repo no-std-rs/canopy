@@ -5,9 +5,16 @@
 extern crate alloc;
 
 pub mod diff;
+pub mod protocol;
 pub mod scanner;
 pub mod snapshot;
 
 pub use diff::{SessionDiff, diff_snapshots};
-pub use scanner::{CanopyScanner, ReadOnlyBus, ScanError};
+pub use protocol::{
+    DiagnosticBus, clear_ecu_dtcs, close_diagnostic_session, describe_unexpected_reply,
+    exchange_one, exchange_with_session_retry, open_diagnostic_session, read_kwp_local,
+    read_option_bit, read_uds_did, toyota_a8_read_expanded, toyota_a8_read_table,
+    toyota_a8_write_expanded,
+};
+pub use scanner::{CanopyScanner, EcuTarget, ReadOnlyBus, ScanError};
 pub use snapshot::{EcuSnapshot, PidSample, VehicleSnapshot};

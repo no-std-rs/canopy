@@ -99,6 +99,125 @@ impl NegativeResponseCode {
             _ => None,
         }
     }
+
+    /// Human-readable short name for diagnostics and logging.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::GeneralReject => "GeneralReject",
+            Self::ServiceNotSupported => "ServiceNotSupported",
+            Self::SubFunctionNotSupported => "SubFunctionNotSupported",
+            Self::IncorrectMessageLengthOrInvalidFormat => "IncorrectMessageLengthOrInvalidFormat",
+            Self::ResponseTooLong => "ResponseTooLong",
+            Self::BusyRepeatRequest => "BusyRepeatRequest",
+            Self::ConditionsNotCorrect => "ConditionsNotCorrect",
+            Self::RequestSequenceError => "RequestSequenceError",
+            Self::RequestOutOfRange => "RequestOutOfRange",
+            Self::SecurityAccessDenied => "SecurityAccessDenied",
+            Self::InvalidKey => "InvalidKey",
+            Self::ExceededNumberOfAttempts => "ExceededNumberOfAttempts",
+            Self::RequiredTimeDelayNotExpired => "RequiredTimeDelayNotExpired",
+            Self::GeneralProgrammingFailure => "GeneralProgrammingFailure",
+            Self::RequestCorrectlyReceivedResponsePending => "ResponsePending",
+            Self::SubFunctionNotSupportedInActiveSession => {
+                "SubFunctionNotSupportedInActiveSession"
+            }
+            Self::ServiceNotSupportedInActiveSession => "ServiceNotSupportedInActiveSession",
+        }
+    }
+}
+
+/// Parsed UDS/KWP application-layer response classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdsResponse<'a> {
+    /// Positive response (`sid = request_sid + 0x40`) with trailing payload bytes.
+    Positive { pos_sid: u8, payload: &'a [u8] },
+    /// Transient `0x7F <req_sid> 0x78` (`ResponsePending`) — caller must wait for final reply.
+    ResponsePending { req_sid: u8 },
+    /// Final negative response (`0x7F <req_sid> <nrc>`).
+    Negative {
+        req_sid: u8,
+        nrc: Option<NegativeResponseCode>,
+        raw_nrc: u8,
+    },
+    /// Empty or truncated frame.
+    Malformed,
+}
+
+/// Classify a raw UDS/KWP PDU into Positive, transient `NRC 0x78` ResponsePending, or Negative.
+pub const fn parse_uds_response(raw: &[u8]) -> UdsResponse<'_> {
+    if raw.is_empty() {
+        return UdsResponse::Malformed;
+    }
+    if raw[0] == 0x7F {
+        if raw.len() < 3 {
+            return UdsResponse::Malformed;
+        }
+        let req_sid = raw[1];
+        let raw_nrc = raw[2];
+        if raw_nrc == 0x78 {
+            return UdsResponse::ResponsePending { req_sid };
+        }
+        return UdsResponse::Negative {
+            req_sid,
+            nrc: NegativeResponseCode::from_byte(raw_nrc),
+            raw_nrc,
+        };
+    }
+    let (_, payload) = raw.split_at(1);
+    UdsResponse::Positive {
+        pos_sid: raw[0],
+        payload,
+    }
+}
+
+/// Returns `true` if `raw` is a transient `0x7F <sid> 0x78` (`ResponsePending`) PDU.
+pub const fn is_response_pending(raw: &[u8]) -> bool {
+    matches!(parse_uds_response(raw), UdsResponse::ResponsePending { .. })
+}
+
+/// Returns `true` if `raw` indicates the ECU dropped back to default session (`NRC 0x7E` / `0x7F`, e.g. KWP P3 timeout).
+pub const fn is_session_timeout_nrc(raw: &[u8]) -> bool {
+    matches!(
+        parse_uds_response(raw),
+        UdsResponse::Negative {
+            raw_nrc: 0x7E | 0x7F,
+            ..
+        }
+    )
+}
+
+/// Returns `true` if `raw` is a functional-broadcast NRC (`0x11`/`0x12`/`0x31`) that ISO 15765-4 suppresses.
+pub const fn is_functional_suppressible_nrc(raw: &[u8]) -> bool {
+    matches!(
+        parse_uds_response(raw),
+        UdsResponse::Negative {
+            raw_nrc: 0x11 | 0x12 | 0x31,
+            ..
+        }
+    )
+}
+
+/// Strip leading/trailing NUL (`0x00`), `0xFF`, control chars, and whitespace from ECU ASCII DIDs/VINs.
+///
+/// Real ECUs frequently pad `0xF187` / `0xF189` / `0xF190` / `0xF191` with `\0` or `0xFF` bytes.
+pub fn sanitize_ascii_ident(bytes: &[u8]) -> Option<&str> {
+    let mut start = 0;
+    let mut end = bytes.len();
+    while start < end && (bytes[start] <= 0x20 || bytes[start] >= 0x7F) {
+        start += 1;
+    }
+    while end > start && (bytes[end - 1] <= 0x20 || bytes[end - 1] >= 0x7F) {
+        end -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    let slice = &bytes[start..end];
+    if slice.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        core::str::from_utf8(slice).ok()
+    } else {
+        None
+    }
 }
 
 /// Structurally read-only UDS requests permitted for safe vehicle observation.
@@ -188,12 +307,15 @@ pub fn check_read_only_uds(payload: &[u8]) -> Result<(), ReadOnlyViolation> {
         0x01 | 0x02 | 0x03 | 0x06 | 0x07 | 0x09 | 0x0A => Ok(()),
         // Mutating OBD-II modes (0x04 Clear DTCs, 0x08 Actuator control)
         0x04 | 0x08 => Err(ReadOnlyViolation::MutatingObdMode(sid)),
-        // UDS DiagnosticSessionControl: only Default (0x01) or Extended (0x03)
+        // UDS / KWP2000 DiagnosticSessionControl:
+        // Permit UDS Default (0x01) & Extended (0x03) plus verified read-only KWP2000 diagnostic
+        // sessions (0x81 KWP Default, 0x89 VAG, 0x92 Mercedes/Fiat/Chrysler, 0xC0 Nissan/Renault/Subaru).
+        // Strictly block UDS Programming (0x02), KWP Programming (0x85), and unknown sessions!
         0x10 => {
-            let sub = payload.get(1).copied().unwrap_or(0) & 0x7F;
-            match sub {
-                0x01 | 0x03 => Ok(()),
-                _ => Err(ReadOnlyViolation::ForbiddenSessionType(sub)),
+            let raw_sub = payload.get(1).copied().unwrap_or(0);
+            match raw_sub {
+                0x01 | 0x03 | 0x81 | 0x83 | 0x89 | 0x92 | 0xC0 => Ok(()),
+                other => Err(ReadOnlyViolation::ForbiddenSessionType(other & 0x7F)),
             }
         }
         // UDS ReadDTCInformation/ReadDID/ReadMemory/Periodic/TesterPresent,
@@ -282,6 +404,67 @@ mod tests {
         assert_eq!(
             check_read_only_uds(&[0x31, 0x01, 0xFF, 0x00]),
             Err(ReadOnlyViolation::ForbiddenUdsService(0x31))
+        );
+        // Verified read-only KWP2000 diagnostic sessions allowed; KWP Programming (0x85) blocked!
+        assert_eq!(check_read_only_uds(&[0x10, 0x81]), Ok(()));
+        assert_eq!(check_read_only_uds(&[0x10, 0x89]), Ok(()));
+        assert_eq!(check_read_only_uds(&[0x10, 0x92]), Ok(()));
+        assert_eq!(check_read_only_uds(&[0x10, 0xC0]), Ok(()));
+        assert_eq!(
+            check_read_only_uds(&[0x10, 0x85]),
+            Err(ReadOnlyViolation::ForbiddenSessionType(0x05))
+        );
+    }
+
+    #[test]
+    fn encodes_protocol_quirk_helpers() {
+        use crate::{AddressingMode, CanId, EcuAddress, LinkConfig};
+
+        // 29-bit ELM327 header split (ATCP + 6-hex ATSH)
+        assert_eq!(
+            CanId::Standard(0x7E0).elm327_tx_header_parts(),
+            (None, 0x7E0)
+        );
+        assert_eq!(
+            CanId::Extended(0x18DA_10F1).elm327_tx_header_parts(),
+            (Some(0x18), 0xDA_10F1)
+        );
+
+        // STN2120 protocol mappings
+        assert_eq!(LinkConfig::MS_CAN_125K.stn_protocol_cmd(), Some("STP53"));
+        assert_eq!(LinkConfig::SW_CAN_33K3.stn_protocol_cmd(), Some("STP63"));
+        assert_eq!(
+            LinkConfig::EXT_CAN_500K.elm327_protocol_cmd(),
+            Some("ATSP7")
+        );
+
+        // Toyota symmetric & BMW asymmetric extended gateways
+        let toy = EcuAddress::toyota_gateway(0x750, 0x758, 0xB5);
+        assert_eq!(
+            toy.addressing,
+            AddressingMode::Extended {
+                tx_ext: 0xB5,
+                rx_ext: 0xB5
+            }
+        );
+        let bmw = EcuAddress::bmw_gateway(0x12);
+        assert_eq!(bmw.tx_id, CanId::Standard(0x6F1));
+        assert_eq!(bmw.rx_id, CanId::Standard(0x612));
+        assert_eq!(
+            bmw.addressing,
+            AddressingMode::Extended {
+                tx_ext: 0x12,
+                rx_ext: 0xF1
+            }
+        );
+
+        // UDS response classification & NUL/0xFF ASCII sanitization
+        assert!(is_response_pending(&[0x7F, 0x3B, 0x78]));
+        assert!(is_session_timeout_nrc(&[0x7F, 0x3B, 0x7F]));
+        assert!(is_functional_suppressible_nrc(&[0x7F, 0x22, 0x31]));
+        assert_eq!(
+            sanitize_ascii_ident(b"\x00  SALAK2D40CA000001\x00\xFF "),
+            Some("SALAK2D40CA000001")
         );
     }
 }

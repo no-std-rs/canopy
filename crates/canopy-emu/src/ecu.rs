@@ -118,6 +118,17 @@ pub struct EcuNode {
 }
 
 impl EcuNode {
+    /// Complete wire address for this ECU (CAN IDs, normal/symmetric/asymmetric extended addressing, and bus link).
+    pub fn address(&self) -> canopy_proto::EcuAddress {
+        canopy_proto::EcuAddress::from_parts(
+            self.cfg.request_id,
+            self.cfg.response_id,
+            self.ext_addr,
+            self.resp_ext_addr,
+            self.cfg.link,
+        )
+    }
+
     pub fn from_config(cfg: EcuConfig) -> Self {
         let mut dids = cfg.uds_dids.clone();
         if let Some(vin) = &cfg.vin {
@@ -787,7 +798,14 @@ impl EcuNode {
                     .count() as u16;
                 let [hi, lo] = count.to_be_bytes();
                 // ISO 14229-1 format identifier 0x01 = ISO_14229-1_DTCFormat
-                self.ok_reply(vec![0x59, 0x01, self.status_availability_mask, 0x01, hi, lo])
+                self.ok_reply(vec![
+                    0x59,
+                    0x01,
+                    self.status_availability_mask,
+                    0x01,
+                    hi,
+                    lo,
+                ])
             }
             0x02 | 0x0F => {
                 let mask = req.get(2).copied().unwrap_or(0xFF);
@@ -1167,8 +1185,7 @@ impl EcuNode {
             merged[i] = (merged[i] & !mask[i]) | (written[i] & mask[i]);
         }
         let mut next_wire = alloc::vec![0u8; mask.len()];
-        let wn =
-            canopy_db::toyota_compress_for_a8_mask(&merged, mask, &mut next_wire).unwrap_or(0);
+        let wn = canopy_db::toyota_compress_for_a8_mask(&merged, mask, &mut next_wire).unwrap_or(0);
         next_wire.truncate(wn);
         let old_val = self.kwp_locals.insert(lid, next_wire.clone());
         self.mut_reply(

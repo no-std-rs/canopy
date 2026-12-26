@@ -19,7 +19,7 @@ use canopy_db::{
     options_for_brand,
 };
 use canopy_emu::{DiscrepancyKind, EmulatorMode, VehicleEmulator, build_brand_vehicle};
-use canopy_proto::{Brand, CanFrame, CanId, LinkProtocol};
+use canopy_proto::{Brand, CanFrame, CanId, LinkConfig, LinkProtocol};
 
 struct DirectEmuBus {
     emu: VehicleEmulator,
@@ -33,29 +33,75 @@ impl ReadOnlyBus for DirectEmuBus {
             .map(|r| (r.response_id, r.payload))
             .collect())
     }
+
+    fn exchange_extended(
+        &mut self,
+        tx: u16,
+        _rx: u16,
+        tx_ext: u8,
+        _rx_ext: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .emu
+            .exchange_extended_pdu(CanId::Standard(tx), tx_ext, payload)
+            .map(|r| r.payload))
+    }
 }
 
 struct LiveTcpBus(TcpElm327Bus);
 
 impl ReadOnlyBus for LiveTcpBus {
+    fn set_link_config(&mut self, link: LinkConfig) -> Result<(), String> {
+        self.0.set_link_config(link)
+    }
+
     fn exchange(&mut self, target: CanId, payload: &[u8]) -> Result<Vec<(CanId, Vec<u8>)>, String> {
         self.0.exchange_pdu(target, payload)
     }
 
     fn set_isotp_pair(&mut self, tx: CanId, rx: Option<CanId>) -> Result<(), String> {
         self.0.set_isotp_pair(tx, rx)
+    }
+
+    fn exchange_extended(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        tx_ext: u8,
+        rx_ext: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.0
+            .exchange_extended_isotp_asym(tx, rx, tx_ext, rx_ext, payload)
     }
 }
 
 struct LiveSerialBus(SerialElm327Bus);
 
 impl ReadOnlyBus for LiveSerialBus {
+    fn set_link_config(&mut self, link: LinkConfig) -> Result<(), String> {
+        self.0.set_link_config(link)
+    }
+
     fn exchange(&mut self, target: CanId, payload: &[u8]) -> Result<Vec<(CanId, Vec<u8>)>, String> {
         self.0.exchange_pdu(target, payload)
     }
 
     fn set_isotp_pair(&mut self, tx: CanId, rx: Option<CanId>) -> Result<(), String> {
         self.0.set_isotp_pair(tx, rx)
+    }
+
+    fn exchange_extended(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        tx_ext: u8,
+        rx_ext: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.0
+            .exchange_extended_isotp_asym(tx, rx, tx_ext, rx_ext, payload)
     }
 }
 
@@ -70,11 +116,12 @@ fn functional_id_for(emu: &VehicleEmulator) -> CanId {
 fn ecu_targets_from(emu: &VehicleEmulator) -> Vec<EcuTarget> {
     emu.ecus
         .iter()
-        .map(|e| EcuTarget {
-            name: e.cfg.short_name.clone(),
-            subsystem: e.cfg.subsystem.clone(),
-            request_id: e.cfg.request_id,
-            response_id: e.cfg.response_id,
+        .map(|e| {
+            EcuTarget::from_address(
+                e.cfg.short_name.clone(),
+                e.cfg.subsystem.clone(),
+                e.address(),
+            )
         })
         .collect()
 }
@@ -1459,9 +1506,9 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                         .set_isotp_pair(CanId::Standard(0x7E0), Some(CanId::Standard(0x7E8)))
                         .is_ok()
                         && let Ok(reps) = bus.exchange(CanId::Standard(0x7E0), &[0x22, 0x05, 0x3B])
-                        && let Some((_, p)) = reps
-                            .into_iter()
-                            .find(|(_, p)| p.len() >= 26 && p[0] == 0x62 && p[1] == 0x05 && p[2] == 0x3B)
+                        && let Some((_, p)) = reps.into_iter().find(|(_, p)| {
+                            p.len() >= 26 && p[0] == 0x62 && p[1] == 0x05 && p[2] == 0x3B
+                        })
                     {
                         let b = &p[3..];
                         let cat_cyls = &b[0..8];
@@ -1478,9 +1525,9 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                         .is_ok()
                     {
                         if let Ok(reps) = bus.exchange(CanId::Standard(0x7E1), &[0x22, 0x1E, 0x85])
-                            && let Some((_, p)) = reps
-                                .into_iter()
-                                .find(|(_, p)| p.len() >= 13 && p[0] == 0x62 && p[1] == 0x1E && p[2] == 0x85)
+                            && let Some((_, p)) = reps.into_iter().find(|(_, p)| {
+                                p.len() >= 13 && p[0] == 0x62 && p[1] == 0x1E && p[2] == 0x85
+                            })
                         {
                             let b = &p[3..13];
                             let v: Vec<i16> = (0..5)
@@ -1492,9 +1539,9 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                             ));
                         }
                         if let Ok(reps) = bus.exchange(CanId::Standard(0x7E1), &[0x22, 0x1E, 0x7E])
-                            && let Some((_, p)) = reps
-                                .into_iter()
-                                .find(|(_, p)| p.len() >= 13 && p[0] == 0x62 && p[1] == 0x1E && p[2] == 0x7E)
+                            && let Some((_, p)) = reps.into_iter().find(|(_, p)| {
+                                p.len() >= 13 && p[0] == 0x62 && p[1] == 0x1E && p[2] == 0x7E
+                            })
                         {
                             let b = &p[3..13];
                             let v: Vec<f32> = (0..5)
@@ -1513,29 +1560,80 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                             .is_ok()
                     {
                         for (did, key, lbl, unit, scale_fn) in [
-                            (0x4028u16, "gwm_bms_soc_pct", "12V Battery SOC (GWM)", "%", 0u8),
-                            (0x402A, "gwm_bms_voltage_v", "12V Battery Voltage (GWM)", "V", 1),
+                            (
+                                0x4028u16,
+                                "gwm_bms_soc_pct",
+                                "12V Battery SOC (GWM)",
+                                "%",
+                                0u8,
+                            ),
+                            (
+                                0x402A,
+                                "gwm_bms_voltage_v",
+                                "12V Battery Voltage (GWM)",
+                                "V",
+                                1,
+                            ),
                             (0x4029, "gwm_bms_temp_c", "12V Battery Temp (GWM)", "C", 2),
-                            (0x4027, "gwm_bms_days", "12V Battery Days in Service (GWM)", "days", 3),
-                            (0x4020, "gwm_bms_resets", "12V Battery Resets (GWM)", "count", 0),
-                            (0x4025, "gwm_bms_quiescent_ma", "12V Quiescent Current (GWM)", "mA", 4),
-                            (0x401C, "gwm_bms_sleep_pct", "Cumulative Sleep Discharge (GWM)", "%", 5),
+                            (
+                                0x4027,
+                                "gwm_bms_days",
+                                "12V Battery Days in Service (GWM)",
+                                "days",
+                                3,
+                            ),
+                            (
+                                0x4020,
+                                "gwm_bms_resets",
+                                "12V Battery Resets (GWM)",
+                                "count",
+                                0,
+                            ),
+                            (
+                                0x4025,
+                                "gwm_bms_quiescent_ma",
+                                "12V Quiescent Current (GWM)",
+                                "mA",
+                                4,
+                            ),
+                            (
+                                0x401C,
+                                "gwm_bms_sleep_pct",
+                                "Cumulative Sleep Discharge (GWM)",
+                                "%",
+                                5,
+                            ),
                         ] {
-                            if let Ok(reps) = bus.exchange(CanId::Standard(0x716), &[0x22, (did >> 8) as u8, did as u8])
-                                && let Some((_, p)) = reps.into_iter().find(|(_, p)| p.len() > 3 && p[0] == 0x62)
+                            if let Ok(reps) = bus.exchange(
+                                CanId::Standard(0x716),
+                                &[0x22, (did >> 8) as u8, did as u8],
+                            ) && let Some((_, p)) =
+                                reps.into_iter().find(|(_, p)| p.len() > 3 && p[0] == 0x62)
                             {
                                 let b = &p[3..];
                                 let val = match scale_fn {
                                     0 => Some(b[0] as f32),
                                     1 => Some((b[0] as f32) * 0.05 + 6.0),
                                     2 => Some((b[0] as f32) - 40.0),
-                                    3 if b.len() >= 2 => Some(u16::from_be_bytes([b[0], b[1]]) as f32),
-                                    4 if b.len() >= 2 => Some((u16::from_be_bytes([b[0], b[1]]) as f32) * 0.5 - 1000.0),
-                                    5 if b.len() >= 2 => Some((u16::from_be_bytes([b[0], b[1]]) as f32) / 50.0),
+                                    3 if b.len() >= 2 => {
+                                        Some(u16::from_be_bytes([b[0], b[1]]) as f32)
+                                    }
+                                    4 if b.len() >= 2 => Some(
+                                        (u16::from_be_bytes([b[0], b[1]]) as f32) * 0.5 - 1000.0,
+                                    ),
+                                    5 if b.len() >= 2 => {
+                                        Some((u16::from_be_bytes([b[0], b[1]]) as f32) / 50.0)
+                                    }
                                     _ => None,
                                 };
                                 if let Some(v) = val {
-                                    decoded.push(("GWM".into(), key.into(), lbl.into(), v, unit.into()));
+                                    decoded.push((
+                                        "GWM".into(),
+                                        key.into(),
+                                        lbl.into(),
+                                        v,
+                                        unit.into(),
+                                    ));
                                 }
                             }
                         }
@@ -1546,11 +1644,18 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                         .is_ok()
                     {
                         let mut tpms_ids = Vec::new();
-                        for (lbl, lo) in [("FL", 0x00u8), ("FR", 0x01), ("RR", 0x02), ("RL", 0x03), ("SP", 0x04)] {
-                            if let Ok(reps) = bus.exchange(CanId::Standard(0x726), &[0x22, 0x2A, lo])
-                                && let Some((_, p)) = reps
-                                    .into_iter()
-                                    .find(|(_, p)| p.len() >= 7 && p[0] == 0x62 && p[1] == 0x2A && p[2] == lo)
+                        for (lbl, lo) in [
+                            ("FL", 0x00u8),
+                            ("FR", 0x01),
+                            ("RR", 0x02),
+                            ("RL", 0x03),
+                            ("SP", 0x04),
+                        ] {
+                            if let Ok(reps) =
+                                bus.exchange(CanId::Standard(0x726), &[0x22, 0x2A, lo])
+                                && let Some((_, p)) = reps.into_iter().find(|(_, p)| {
+                                    p.len() >= 7 && p[0] == 0x62 && p[1] == 0x2A && p[2] == lo
+                                })
                             {
                                 tpms_ids.push(format!("{lbl}={}", bytes_to_hex(&p[3..7])));
                             }
@@ -1559,9 +1664,9 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                             extras.push(format!("BCM TPMS Sensor IDs: {}", tpms_ids.join(" ")));
                         }
                         if let Ok(reps) = bus.exchange(CanId::Standard(0x726), &[0x22, 0xC0, 0x0B])
-                            && let Some((_, p)) = reps
-                                .into_iter()
-                                .find(|(_, p)| p.len() >= 59 && p[0] == 0x62 && p[1] == 0xC0 && p[2] == 0x0B)
+                            && let Some((_, p)) = reps.into_iter().find(|(_, p)| {
+                                p.len() >= 59 && p[0] == 0x62 && p[1] == 0xC0 && p[2] == 0x0B
+                            })
                         {
                             let b = &p[3..59];
                             let mut active = Vec::new();
@@ -1572,9 +1677,14 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                                 }
                             }
                             if active.is_empty() {
-                                extras.push("BCM Alarm Trigger History (0xC00B): 0 recorded events".into());
+                                extras.push(
+                                    "BCM Alarm Trigger History (0xC00B): 0 recorded events".into(),
+                                );
                             } else {
-                                extras.push(format!("BCM Alarm Trigger History (0xC00B): {}", active.join(" ")));
+                                extras.push(format!(
+                                    "BCM Alarm Trigger History (0xC00B): {}",
+                                    active.join(" ")
+                                ));
                             }
                         }
                     }
@@ -1626,8 +1736,14 @@ fn cmd_garage(args: &[String]) -> ExitCode {
                     }
                     if let Some((src_lbl, main_b, eucd_b)) = ccf_src {
                         let total_len = main_b.len() + eucd_b.len();
-                        let complete_tag = if total_len >= 448 { "complete" } else { "PARTIAL (<448B!)" };
-                        extras.push(format!("L319 CCF Read ({src_lbl}): {total_len} bytes ({complete_tag})"));
+                        let complete_tag = if total_len >= 448 {
+                            "complete"
+                        } else {
+                            "PARTIAL (<448B!)"
+                        };
+                        extras.push(format!(
+                            "L319 CCF Read ({src_lbl}): {total_len} bytes ({complete_tag})"
+                        ));
                         for field in L319_CCF_FIELDS {
                             if let Some(dec) = decode_l319_ccf_field(field, &main_b, &eucd_b) {
                                 let val_s = match dec {
