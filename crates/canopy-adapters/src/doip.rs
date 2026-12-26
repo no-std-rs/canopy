@@ -267,14 +267,42 @@ struct DoipIo<S> {
     tester_addr: u16,
     max_payload_bytes: usize,
     rx_buf: Vec<u8>,
+    tx_buf: Vec<u8>,
+    tx_off: usize,
 }
 
 impl<S: AsyncByteStream + Unpin> DoipIo<S> {
-    async fn send_frame(&mut self, frame: &DoipFrame) -> Result<(), AsyncDoipError<S::Error>> {
-        let encoded = frame.encode();
-        self.stream.write_all(&encoded).await?;
-        self.stream.flush().await.map_err(AsyncDoipError::Stream)?;
+    /// Drain any previously queued outbound DoIP frame bytes and flush the stream.
+    ///
+    /// Cancellation-safe: if a future is dropped partway through writing (e.g. a response
+    /// timeout firing while a backpressured `ALIVE_CHECK_RESPONSE` is in flight), `tx_buf`
+    /// and `tx_off` retain the remaining bytes so the next call completes the frame cleanly
+    /// without corrupting DoIP stream framing.
+    async fn flush_pending_tx(&mut self) -> Result<(), AsyncDoipError<S::Error>> {
+        while self.tx_off < self.tx_buf.len() {
+            let n = self
+                .stream
+                .write(&self.tx_buf[self.tx_off..])
+                .await
+                .map_err(AsyncDoipError::Stream)?;
+            if n == 0 {
+                return Err(AsyncDoipError::UnexpectedEof);
+            }
+            self.tx_off += n;
+        }
+        if !self.tx_buf.is_empty() {
+            self.stream.flush().await.map_err(AsyncDoipError::Stream)?;
+            self.tx_buf.clear();
+            self.tx_off = 0;
+        }
         Ok(())
+    }
+
+    async fn send_frame(&mut self, frame: &DoipFrame) -> Result<(), AsyncDoipError<S::Error>> {
+        self.flush_pending_tx().await?;
+        self.tx_buf = frame.encode();
+        self.tx_off = 0;
+        self.flush_pending_tx().await
     }
 
     /// Cancellation-safe ISO 13400-2 frame reader backed by `self.rx_buf`.
@@ -325,6 +353,7 @@ impl<S: AsyncByteStream + Unpin> DoipIo<S> {
     async fn recv_frame_handling_alive_check(
         &mut self,
     ) -> Result<DoipFrame, AsyncDoipError<S::Error>> {
+        self.flush_pending_tx().await?;
         loop {
             let frame = self.recv_frame().await?;
             if frame.payload_type == payload_type::ALIVE_CHECK_REQUEST {
@@ -467,6 +496,8 @@ impl<S, D> AsyncDoipClient<S, D> {
                 tester_addr,
                 max_payload_bytes: DEFAULT_MAX_DOIP_PAYLOAD_BYTES,
                 rx_buf: Vec::new(),
+                tx_buf: Vec::new(),
+                tx_off: 0,
             },
             delay,
             gateway_addr: None,
@@ -1463,5 +1494,187 @@ mod tests {
         assert!(report.ecus[2].online);
         assert_eq!(report.ecus[2].dtcs.len(), 4);
         assert!(client.delay().delays_started >= 4);
+    }
+
+    #[test]
+    fn async_doip_client_preserves_partial_alive_check_write_across_timeout() {
+        use core::{
+            future::{Future, poll_fn},
+            task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+        };
+
+        struct StepDelay(usize);
+        impl AsyncDelay for StepDelay {
+            fn delay_us(&mut self, _us: u32) -> impl Future<Output = ()> + '_ {
+                let mut rem = self.0;
+                poll_fn(move |cx| {
+                    if rem > 0 {
+                        rem -= 1;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+            }
+        }
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+                RawWaker::new(ptr, &VTABLE)
+            }
+            unsafe fn wake_fn(_ptr: *const ()) {}
+            unsafe fn drop_fn(_ptr: *const ()) {}
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone_fn, wake_fn, wake_fn, drop_fn);
+            let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = core::pin::pin!(fut);
+            for _ in 0..50_000 {
+                if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                    return out;
+                }
+            }
+            panic!("future stalled");
+        }
+
+        /// Backpressured DoIP stream that stalls writes partway through the first
+        /// `ALIVE_CHECK_RESPONSE` so the exchange timeout cancels it mid-frame, then
+        /// resumes accepting bytes and validates every decoded frame remains intact.
+        struct BackpressuredAliveCheckStream {
+            in_buf: Vec<u8>,
+            out_buf: VecDeque<u8>,
+            decoded_types: Vec<u16>,
+            stall_after_partial_alive_rsp: bool,
+            partial_bytes_accepted: usize,
+        }
+
+        impl AsyncByteStream for BackpressuredAliveCheckStream {
+            type Error = core::convert::Infallible;
+
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                if self.out_buf.is_empty() {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(self.out_buf.len());
+                for slot in &mut buf[..take] {
+                    *slot = self.out_buf.pop_front().unwrap();
+                }
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                if self.stall_after_partial_alive_rsp {
+                    if self.partial_bytes_accepted == 0 {
+                        // Accept only 4 bytes of the 10-byte ALIVE_CHECK_RESPONSE, then stall until timeout!
+                        let take = buf.len().min(4);
+                        self.in_buf.extend_from_slice(&buf[..take]);
+                        self.partial_bytes_accepted = take;
+                        return Poll::Ready(Ok(take));
+                    }
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+
+                self.in_buf.extend_from_slice(buf);
+                while let Some((frame, consumed)) = DoipFrame::decode(&self.in_buf) {
+                    self.in_buf.drain(..consumed);
+                    self.decoded_types.push(frame.payload_type);
+                    match frame.payload_type {
+                        payload_type::ROUTING_ACTIVATION_REQUEST => {
+                            self.out_buf.extend(
+                                DoipFrame::new(
+                                    payload_type::ROUTING_ACTIVATION_RESPONSE,
+                                    vec![0x0E, 0x80, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00],
+                                )
+                                .encode(),
+                            );
+                        }
+                        payload_type::DIAGNOSTIC_MESSAGE => {
+                            let dst = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
+                            if dst == 0x17A0 {
+                                // Emit POS_ACK + ALIVE_CHECK_REQUEST, then backpressure the alive-check reply!
+                                self.out_buf.extend(
+                                    DoipFrame::new(
+                                        payload_type::DIAGNOSTIC_MESSAGE_POS_ACK,
+                                        vec![0x17, 0xA0, 0x0E, 0x80, 0x00],
+                                    )
+                                    .encode(),
+                                );
+                                self.out_buf.extend(
+                                    DoipFrame::new(payload_type::ALIVE_CHECK_REQUEST, Vec::new())
+                                        .encode(),
+                                );
+                                self.stall_after_partial_alive_rsp = true;
+                            } else if dst == 0x1726 {
+                                self.out_buf.extend(
+                                    DoipFrame::new(
+                                        payload_type::DIAGNOSTIC_MESSAGE_POS_ACK,
+                                        vec![0x17, 0x26, 0x0E, 0x80, 0x00],
+                                    )
+                                    .encode(),
+                                );
+                                self.out_buf.extend(
+                                    DoipFrame::new(
+                                        payload_type::DIAGNOSTIC_MESSAGE,
+                                        vec![0x17, 0x26, 0x0E, 0x80, 0x62, 0xF1, 0x90, b'O', b'K'],
+                                    )
+                                    .encode(),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let stream = BackpressuredAliveCheckStream {
+            in_buf: Vec::new(),
+            out_buf: VecDeque::new(),
+            decoded_types: Vec::new(),
+            stall_after_partial_alive_rsp: false,
+            partial_bytes_accepted: 0,
+        };
+        let mut client = AsyncDoipClient::with_delay(stream, StepDelay(6), 0x0E80)
+            .with_response_timeout_us(Some(100_000));
+        block_on(client.activate_routing()).unwrap();
+
+        // First exchange times out mid-way through writing ALIVE_CHECK_RESPONSE (4 of 10 bytes sent)!
+        let r1 = block_on(client.exchange_uds(0x17A0, &[0x19, 0x02, 0xFF]));
+        assert_eq!(r1, Err(AsyncDoipError::NoResponse));
+        assert_eq!(client.stream().partial_bytes_accepted, 4);
+
+        // Relieve backpressure: next exchange MUST finish the interrupted ALIVE_CHECK_RESPONSE
+        // cleanly before sending the new BCM request, with zero framing corruption!
+        client.stream_mut().stall_after_partial_alive_rsp = false;
+        let r2 = block_on(client.exchange_uds(0x1726, &[0x22, 0xF1, 0x90])).unwrap();
+        assert_eq!(r2, vec![0x62, 0xF1, 0x90, b'O', b'K']);
+        assert_eq!(
+            client.stream().decoded_types,
+            vec![
+                payload_type::ROUTING_ACTIVATION_REQUEST,
+                payload_type::DIAGNOSTIC_MESSAGE,
+                payload_type::ALIVE_CHECK_RESPONSE,
+                payload_type::DIAGNOSTIC_MESSAGE,
+            ]
+        );
     }
 }
