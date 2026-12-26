@@ -40,6 +40,9 @@ pub struct VirtualElm327 {
     pub battery_volts_mv: u16,
     pub elm_log: Vec<ElmExchangeRecord>,
     pending_cf_frames: Vec<String>,
+    rx_isotp_buf: Vec<u8>,
+    rx_isotp_expected: usize,
+    rx_isotp_ext_addr: Option<u8>,
     elm_seq: u64,
 }
 
@@ -68,6 +71,9 @@ impl VirtualElm327 {
             battery_volts_mv: 14_200,
             elm_log: Vec::new(),
             pending_cf_frames: Vec::new(),
+            rx_isotp_buf: Vec::new(),
+            rx_isotp_expected: 0,
+            rx_isotp_ext_addr: None,
             elm_seq: 0,
         }
     }
@@ -80,6 +86,9 @@ impl VirtualElm327 {
         self.auto_format = true;
         self.flow_control_auto = true;
         self.pending_cf_frames.clear();
+        self.rx_isotp_buf.clear();
+        self.rx_isotp_expected = 0;
+        self.rx_isotp_ext_addr = None;
         let is_ext = self.vehicle.default_link.protocol == LinkProtocol::Iso15765Can29;
         self.tx_header = if is_ext {
             CanId::OBD_FUNCTIONAL_29
@@ -202,11 +211,17 @@ impl VirtualElm327 {
             "CAF0" => {
                 self.auto_format = false;
                 self.pending_cf_frames.clear();
+                self.rx_isotp_buf.clear();
+                self.rx_isotp_expected = 0;
+                self.rx_isotp_ext_addr = None;
                 String::from("OK")
             }
             "CAF1" => {
                 self.auto_format = true;
                 self.pending_cf_frames.clear();
+                self.rx_isotp_buf.clear();
+                self.rx_isotp_expected = 0;
+                self.rx_isotp_ext_addr = None;
                 String::from("OK")
             }
             "CFC0" => {
@@ -402,11 +417,26 @@ impl VirtualElm327 {
         }
     }
 
-    fn handle_st(&self, cmd: &str) -> String {
+    fn handle_st(&mut self, cmd: &str) -> String {
         match cmd {
             "STI" | "STIX" => String::from("STN1110 v5.6.5 (CANopy)"),
             "STDI" => String::from("CANopy Virtual STN"),
             "STSN" => String::from("111000000001"),
+            "STCAF0" => {
+                self.can_ext_addr = None;
+                String::from("OK")
+            }
+            _ if cmd.starts_with("STCAF1,") => {
+                let hex = &cmd["STCAF1,".len()..];
+                if hex.len() == 2
+                    && let Ok(ea) = u8::from_str_radix(hex, 16)
+                {
+                    self.can_ext_addr = Some(ea);
+                    String::from("OK")
+                } else {
+                    String::from("?")
+                }
+            }
             // Do not claim vLinker (`VTI`/`VT*`) unless vLinker's proprietary `vtswgp` framing is implemented.
             _ if cmd.starts_with("VT") => String::from("?"),
             _ if cmd.starts_with("ST") => String::from("OK"),
@@ -428,11 +458,25 @@ impl VirtualElm327 {
             return String::from("?");
         }
 
-        // In ATCAF0 (manual ISO-TP formatting, used heavily by LeafSpy Pro & Carista):
-        // - Flow Control frame `30 xx yy` flushes buffered Consecutive Frames (when ATCFC0).
+        // In ATCAF0 (manual ISO-TP formatting, used by LeafSpy Pro, Carista, CarScanner, and CANopy):
+        // - Detect implicit extended addressing when byte 0 matches an extended-address ECU on `tx_header`.
+        // - Flow Control `30 xx yy` flushes buffered Consecutive Frames (when ATCFC0).
+        // - First Frame `1L LL ...` buffers multi-frame TX and replies with an ECU Flow Control frame.
+        // - Consecutive Frame `2N ...` appends to buffered multi-frame TX until complete.
         // - Single Frame `0L <L bytes...>` unwraps the explicit ISO-TP PCI length byte.
+        let mut effective_ea = self.can_ext_addr;
         let req_bytes: Vec<u8> = if !self.auto_format {
-            let body = if let Some(ea) = self.can_ext_addr
+            if effective_ea.is_none()
+                && raw_bytes.len() >= 2
+                && self
+                    .vehicle
+                    .ecus
+                    .iter()
+                    .any(|e| e.cfg.request_id == self.tx_header && e.ext_addr == Some(raw_bytes[0]))
+            {
+                effective_ea = Some(raw_bytes[0]);
+            }
+            let body = if let Some(ea) = effective_ea
                 && raw_bytes.len() >= 2
                 && raw_bytes[0] == ea
             {
@@ -448,6 +492,65 @@ impl VirtualElm327 {
                 let out = self.pending_cf_frames.join(eol);
                 self.pending_cf_frames.clear();
                 return out;
+            } else if pci == 0x1 && body.len() >= 2 {
+                let total_len = (((body[0] & 0x0F) as usize) << 8) | (body[1] as usize);
+                self.rx_isotp_buf.clear();
+                self.rx_isotp_buf.extend_from_slice(&body[2..]);
+                self.rx_isotp_expected = total_len;
+                self.rx_isotp_ext_addr = effective_ea;
+                // Find the responding ECU CAN ID for the Flow Control frame
+                let resp_id = self
+                    .vehicle
+                    .ecus
+                    .iter()
+                    .find(|e| e.cfg.request_id == self.tx_header && e.ext_addr == effective_ea)
+                    .or_else(|| {
+                        self.vehicle
+                            .ecus
+                            .iter()
+                            .find(|e| e.cfg.request_id == self.tx_header)
+                    })
+                    .map(|e| e.cfg.response_id)
+                    .or(self.rx_filter)
+                    .unwrap_or(CanId::Standard(0x7E8));
+                let id_str = match resp_id {
+                    CanId::Standard(id) => format!("{id:03X}"),
+                    CanId::Extended(id) => format!("{id:08X}"),
+                };
+                let mut fc = [0x55u8; 8];
+                if let Some(ea) = effective_ea {
+                    fc[0] = ea;
+                    fc[1] = 0x30;
+                    fc[2] = 0x00;
+                    fc[3] = 0x00;
+                } else {
+                    fc[0] = 0x30;
+                    fc[1] = 0x00;
+                    fc[2] = 0x00;
+                }
+                let data_str = format_hex(&fc, self.spaces);
+                return if self.headers {
+                    if self.spaces {
+                        format!("{id_str} {data_str}")
+                    } else {
+                        format!("{id_str}{data_str}")
+                    }
+                } else {
+                    data_str
+                };
+            } else if pci == 0x2 && self.rx_isotp_expected > 0 {
+                if self.rx_isotp_ext_addr.is_some() {
+                    effective_ea = self.rx_isotp_ext_addr;
+                }
+                self.rx_isotp_buf.extend_from_slice(&body[1..]);
+                if self.rx_isotp_buf.len() < self.rx_isotp_expected {
+                    return String::from("NO DATA");
+                }
+                let mut assembled = core::mem::take(&mut self.rx_isotp_buf);
+                assembled.truncate(self.rx_isotp_expected);
+                self.rx_isotp_expected = 0;
+                self.rx_isotp_ext_addr = None;
+                assembled
             } else if pci == 0x0 {
                 let sf_len = (body[0] & 0x0F) as usize;
                 if (1..=7).contains(&sf_len) && body.len() > sf_len {
@@ -463,7 +566,18 @@ impl VirtualElm327 {
         };
 
         self.pending_cf_frames.clear();
-        let replies = self.vehicle.exchange_pdu(self.tx_header, &req_bytes);
+        let replies = if let Some(ea) = effective_ea {
+            if let Some(ext_reply) = self
+                .vehicle
+                .exchange_extended_pdu(self.tx_header, ea, &req_bytes)
+            {
+                alloc::vec![ext_reply]
+            } else {
+                self.vehicle.exchange_pdu(self.tx_header, &req_bytes)
+            }
+        } else {
+            self.vehicle.exchange_pdu(self.tx_header, &req_bytes)
+        };
         let filtered: Vec<_> = replies
             .into_iter()
             .filter(|r| self.rx_filter.is_none_or(|f| f == r.response_id))
@@ -481,7 +595,7 @@ impl VirtualElm327 {
                     CanId::Standard(id) => format!("{id:03X}"),
                     CanId::Extended(id) => format!("{id:08X}"),
                 };
-                if let Some(ea) = self.can_ext_addr {
+                if let Some(ea) = effective_ea {
                     // ISO 15765-2 Extended Addressing (e.g. Toyota 0x750->0x758 with ATCEA40):
                     // Byte 0 of every CAN frame carries the target/source extended address `ea`.
                     let mut raw_frames: Vec<[u8; 8]> = Vec::new();
@@ -761,10 +875,10 @@ mod tests {
         }
         assert!(toyota.handle_line("013E1").contains("75840017E5555555555"));
 
-        // Toyota 0xA8 0x03 Customize TLV & 32-byte UDS 22 2200 support bitmap over extended addressing
+        // Toyota 0xA8 0x03 Customize TLV (real ZVW40 Main Body 0x750:40) & 32-byte UDS 22 2200 support bitmap over extended addressing
         let a8 = toyota.handle_line("02A803AAAAAAAA");
         assert!(
-            a8.contains("7584010") && a8.contains("E8030101FF"),
+            a8.contains("7584010") && a8.contains("E8031104"),
             "bad A803: {a8}"
         );
         let bm = toyota.handle_line("03222200AAAAAA");
@@ -772,7 +886,40 @@ mod tests {
             bm.contains("758401023622200"),
             "expected 35-byte (0x23) 22 2200: {bm}"
         );
-        assert_eq!(toyota.vehicle.discrepancies.len(), 0);
+
+        // STN1110 STCAF1,B5 extended addressing -> Toyota Smart Key ECU (0x750:B5) KWP 21 12
+        assert!(toyota.handle_line("STCAF1,B5").contains("OK"));
+        let sk = toyota.handle_line("022112");
+        assert!(
+            sk.contains("758B504611220F0"),
+            "expected Smart Key 0x750:B5 21 12 = 20 F0: {sk}"
+        );
+        assert!(toyota.handle_line("STCAF0").contains("OK"));
+
+        // Implicit ATCAF0 raw extended ISO-TP multi-frame TX/RX (without ATCEA/STCAF1, used by CANopy Elm327Client)
+        assert!(toyota.handle_line("ATCAF0").contains("OK"));
+        assert!(toyota.handle_line("ATCFC0").contains("OK"));
+        let fc = toyota.handle_line("B510083B1220D000");
+        assert!(
+            fc.contains("758B5300000"),
+            "expected Smart Key Flow Control: {fc}"
+        );
+        let wr_ok = toyota.handle_line("B521000000000000");
+        assert!(
+            wr_ok.contains("758B5027B12"),
+            "expected Smart Key 7B 12 write ack: {wr_ok}"
+        );
+        let rd_back = toyota.handle_line("B502211200000000");
+        assert!(
+            rd_back.contains("758B504611220D0"),
+            "expected updated 20 D0 read-back: {rd_back}"
+        );
+        // The single recorded discrepancy is the intentional MutatingServiceObserved audit for 3B 12.
+        assert_eq!(toyota.vehicle.discrepancies.len(), 1);
+        assert_eq!(
+            toyota.vehicle.discrepancies[0].kind,
+            canopy_emu::DiscrepancyKind::MutatingServiceObserved
+        );
     }
 
     #[test]

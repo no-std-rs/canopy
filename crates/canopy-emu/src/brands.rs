@@ -1210,6 +1210,9 @@ fn build_toyota_prius_plus() -> VehicleEmulator {
         );
         main_body.kwp_locals.insert(0x12, vec![0x78, 0x60]);
         main_body.kwp_locals.insert(0x14, vec![0x8A, 0x00, 0x00]);
+        for &did in &[0x2000u16, 0x2100, 0x2200, 0x2300] {
+            main_body.dids.entry(did).or_insert_with(|| vec![0xFFu8; 32]);
+        }
         veh.ecus.push(main_body);
 
         let mut smart_key = crate::ecu::EcuNode::from_config(std_ecu(
@@ -1232,6 +1235,9 @@ fn build_toyota_prius_plus() -> VehicleEmulator {
         );
         smart_key.kwp_locals.insert(0x11, vec![0x18, 0x00]);
         smart_key.kwp_locals.insert(0x12, vec![0x20, 0xF0]);
+        for &did in &[0x2000u16, 0x2100, 0x2200, 0x2300] {
+            smart_key.dids.entry(did).or_insert_with(|| vec![0xFFu8; 32]);
+        }
         veh.ecus.push(smart_key);
     }
     if let Some(abs_ecu) = veh.ecus.iter_mut().find(|e| e.cfg.short_name == "ABS") {
