@@ -4,7 +4,10 @@
 
 use alloc::{collections::VecDeque, vec, vec::Vec};
 use canopy_emu::VehicleEmulator;
-use canopy_proto::{AsyncByteStream, AsyncDiagnosticBus, AsyncIoError, CanId, is_response_pending};
+use canopy_proto::{
+    AsyncByteStream, AsyncDelay, AsyncDiagnosticBus, AsyncIoError, CanId, NoopDelay,
+    is_response_pending, with_timeout,
+};
 use core::{
     pin::Pin,
     task::{Context, Poll},
@@ -253,128 +256,72 @@ impl<E> From<AsyncIoError<E>> for AsyncDoipError<E> {
     }
 }
 
-/// Pure `#![no_std]` async ISO 13400-2 DoIP client over any [`AsyncByteStream`].
-///
-/// Implements [`AsyncDiagnosticBus`] so all CANopy async scanners, garage pollers,
-/// and comfort workflows run natively over DoIP with zero `std` and zero runtime lock-in.
-pub struct AsyncDoipClient<S> {
+/// Returns `true` if `addr` is an ISO 13400-2 functional group logical address
+/// (`0xE400..=0xEFFF`) or legacy CAN functional broadcast alias (`0x1FFF` / `0x07DF`).
+const fn is_functional_doip_addr(addr: u16) -> bool {
+    matches!(addr, 0xE400..=0xEFFF | 0x1FFF | 0x07DF)
+}
+
+struct DoipIo<S> {
     stream: S,
     tester_addr: u16,
-    gateway_addr: Option<u16>,
-    routing_active: bool,
-    logical_addr_offset: u16,
     max_payload_bytes: usize,
+    rx_buf: Vec<u8>,
 }
 
-impl<S> AsyncDoipClient<S> {
-    /// Create a new unactivated DoIP client wrapping `stream` with tester logical address
-    /// `tester_addr` (ISO 13400-2 standard external test equipment range: `0x0E00..=0x0EFF`,
-    /// commonly `0x0E80`).
-    pub const fn new(stream: S, tester_addr: u16) -> Self {
-        Self {
-            stream,
-            tester_addr,
-            gateway_addr: None,
-            routing_active: false,
-            logical_addr_offset: 0x0000,
-            max_payload_bytes: DEFAULT_MAX_DOIP_PAYLOAD_BYTES,
-        }
-    }
-
-    /// Optional bitmask ORed with 11-bit CAN IDs when mapping [`CanId::Standard`] in
-    /// [`AsyncDiagnosticBus::exchange_pdu`] (e.g. `0x1000` for JLR/Volvo/VAG `0x1726` addressing).
-    pub const fn with_logical_addr_offset(mut self, offset: u16) -> Self {
-        self.logical_addr_offset = offset;
-        self
-    }
-
-    /// Configure the maximum accepted DoIP frame payload size in bytes.
-    pub fn with_max_payload_bytes(mut self, limit: usize) -> Self {
-        self.max_payload_bytes = limit.max(64);
-        self
-    }
-
-    pub const fn tester_addr(&self) -> u16 {
-        self.tester_addr
-    }
-
-    pub const fn gateway_addr(&self) -> Option<u16> {
-        self.gateway_addr
-    }
-
-    pub const fn is_routing_active(&self) -> bool {
-        self.routing_active
-    }
-
-    pub fn stream(&self) -> &S {
-        &self.stream
-    }
-
-    pub fn stream_mut(&mut self) -> &mut S {
-        &mut self.stream
-    }
-
-    pub fn into_inner(self) -> S {
-        self.stream
-    }
-
-    fn map_can_id_to_logical(&self, tx: CanId) -> u16 {
-        match tx {
-            CanId::Standard(0x7DF) => 0xE400,
-            CanId::Standard(id) => self.logical_addr_offset | id,
-            CanId::Extended(id) if id == CanId::OBD_FUNCTIONAL_29.raw() => 0xE400,
-            CanId::Extended(id) if (id & 0x00FF_0000) == 0x00DA_0000 => ((id >> 8) & 0xFF) as u16,
-            CanId::Extended(id) => (id & 0xFFFF) as u16,
-        }
-    }
-}
-
-impl<S: AsyncByteStream + Unpin> AsyncDoipClient<S> {
-    /// Wrap `stream` and immediately perform ISO 13400-2 routing activation (`0x0005` -> `0x0006`).
-    pub async fn connect_and_activate(
-        stream: S,
-        tester_addr: u16,
-    ) -> Result<Self, AsyncDoipError<S::Error>> {
-        let mut client = Self::new(stream, tester_addr);
-        client.activate_routing().await?;
-        Ok(client)
-    }
-
-    /// Send one encoded ISO 13400-2 [`DoipFrame`] and flush the stream.
-    pub async fn send_frame(&mut self, frame: &DoipFrame) -> Result<(), AsyncDoipError<S::Error>> {
+impl<S: AsyncByteStream + Unpin> DoipIo<S> {
+    async fn send_frame(&mut self, frame: &DoipFrame) -> Result<(), AsyncDoipError<S::Error>> {
         let encoded = frame.encode();
         self.stream.write_all(&encoded).await?;
         self.stream.flush().await.map_err(AsyncDoipError::Stream)?;
         Ok(())
     }
 
-    /// Receive one complete ISO 13400-2 [`DoipFrame`] (safe across 1-byte stream fragmentation).
-    pub async fn recv_frame(&mut self) -> Result<DoipFrame, AsyncDoipError<S::Error>> {
-        let mut hdr = [0u8; 8];
-        self.stream.read_exact(&mut hdr).await?;
-        if (hdr[0] ^ hdr[1]) != 0xFF {
-            return Err(AsyncDoipError::InvalidHeader {
-                version: hdr[0],
-                inverse: hdr[1],
-            });
+    /// Cancellation-safe ISO 13400-2 frame reader backed by `self.rx_buf`.
+    ///
+    /// Dropping this future (e.g. via [`with_timeout`]) never discards already-received bytes.
+    async fn recv_frame(&mut self) -> Result<DoipFrame, AsyncDoipError<S::Error>> {
+        let mut tmp = [0u8; 256];
+        loop {
+            if self.rx_buf.len() >= 8 {
+                if (self.rx_buf[0] ^ self.rx_buf[1]) != 0xFF {
+                    let (version, inverse) = (self.rx_buf[0], self.rx_buf[1]);
+                    self.rx_buf.clear();
+                    return Err(AsyncDoipError::InvalidHeader { version, inverse });
+                }
+                let ptype = u16::from_be_bytes([self.rx_buf[2], self.rx_buf[3]]);
+                let plen = u32::from_be_bytes([
+                    self.rx_buf[4],
+                    self.rx_buf[5],
+                    self.rx_buf[6],
+                    self.rx_buf[7],
+                ]) as usize;
+                if plen > self.max_payload_bytes {
+                    self.rx_buf.clear();
+                    return Err(AsyncDoipError::PayloadTooLarge {
+                        len: plen,
+                        limit: self.max_payload_bytes,
+                    });
+                }
+                if self.rx_buf.len() >= 8 + plen {
+                    let payload = self.rx_buf[8..8 + plen].to_vec();
+                    self.rx_buf.drain(..8 + plen);
+                    return Ok(DoipFrame::new(ptype, payload));
+                }
+            }
+
+            let n = self
+                .stream
+                .read(&mut tmp)
+                .await
+                .map_err(AsyncDoipError::Stream)?;
+            if n == 0 {
+                return Err(AsyncDoipError::UnexpectedEof);
+            }
+            self.rx_buf.extend_from_slice(&tmp[..n]);
         }
-        let ptype = u16::from_be_bytes([hdr[2], hdr[3]]);
-        let plen = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-        if plen > self.max_payload_bytes {
-            return Err(AsyncDoipError::PayloadTooLarge {
-                len: plen,
-                limit: self.max_payload_bytes,
-            });
-        }
-        let mut payload = vec![0u8; plen];
-        if plen > 0 {
-            self.stream.read_exact(&mut payload).await?;
-        }
-        Ok(DoipFrame::new(ptype, payload))
     }
 
-    /// Receive the next non-alive-check frame, automatically answering ISO 13400-2
-    /// `ALIVE_CHECK_REQUEST` (`0x0007`) keep-alives inline.
     async fn recv_frame_handling_alive_check(
         &mut self,
     ) -> Result<DoipFrame, AsyncDoipError<S::Error>> {
@@ -392,14 +339,244 @@ impl<S: AsyncByteStream + Unpin> AsyncDoipClient<S> {
         }
     }
 
+    async fn await_diagnostic_ack(
+        &mut self,
+        target_addr: u16,
+    ) -> Result<(), AsyncDoipError<S::Error>> {
+        loop {
+            let ack = self.recv_frame_handling_alive_check().await?;
+            match ack.payload_type {
+                payload_type::DIAGNOSTIC_MESSAGE_POS_ACK => {
+                    if ack.payload.len() >= 4 {
+                        let ack_sa = u16::from_be_bytes([ack.payload[0], ack.payload[1]]);
+                        let ack_ta = u16::from_be_bytes([ack.payload[2], ack.payload[3]]);
+                        if ack_sa != target_addr || ack_ta != self.tester_addr {
+                            continue;
+                        }
+                    }
+                    return Ok(());
+                }
+                // Drain late secondary ECU responses left over from an earlier functional broadcast.
+                payload_type::DIAGNOSTIC_MESSAGE => continue,
+                payload_type::DIAGNOSTIC_MESSAGE_NEG_ACK => {
+                    if ack.payload.len() >= 4 {
+                        let ack_sa = u16::from_be_bytes([ack.payload[0], ack.payload[1]]);
+                        let ack_ta = u16::from_be_bytes([ack.payload[2], ack.payload[3]]);
+                        if ack_sa != target_addr || ack_ta != self.tester_addr {
+                            continue;
+                        }
+                    }
+                    let code = ack.payload.get(4).copied().unwrap_or(0xFF);
+                    return Err(AsyncDoipError::DiagnosticNack(code));
+                }
+                payload_type::GENERIC_NACK => {
+                    let code = ack.payload.first().copied().unwrap_or(0xFF);
+                    return Err(AsyncDoipError::GenericNack(code));
+                }
+                other => return Err(AsyncDoipError::UnexpectedPayloadType(other)),
+            }
+        }
+    }
+
+    async fn await_diagnostic_reply(
+        &mut self,
+        target_addr: u16,
+        req_sid: Option<u8>,
+    ) -> Result<Vec<u8>, AsyncDoipError<S::Error>> {
+        let functional = is_functional_doip_addr(target_addr);
+        let mut pending_seen: u8 = 0;
+        loop {
+            let resp = self.recv_frame_handling_alive_check().await?;
+            match resp.payload_type {
+                payload_type::DIAGNOSTIC_MESSAGE => {
+                    if resp.payload.len() < 4 {
+                        return Err(AsyncDoipError::MalformedDiagnosticMessage);
+                    }
+                    let resp_sa = u16::from_be_bytes([resp.payload[0], resp.payload[1]]);
+                    let resp_ta = u16::from_be_bytes([resp.payload[2], resp.payload[3]]);
+                    // Always require replies addressed to our tester logical address; for physical
+                    // requests also require `SA == target_addr` so delayed replies from another ECU
+                    // (e.g. a prior functional broadcast) are never misattributed to `target_addr`.
+                    if resp_ta != self.tester_addr || (!functional && resp_sa != target_addr) {
+                        continue;
+                    }
+                    let reply = &resp.payload[4..];
+                    if req_sid.is_some_and(|sid| is_response_pending(reply) && reply[1] == sid) {
+                        pending_seen = pending_seen.saturating_add(1);
+                        if pending_seen > MAX_DOIP_PENDING_RESPONSES {
+                            return Err(AsyncDoipError::TooManyPendingResponses);
+                        }
+                        continue;
+                    }
+                    return Ok(reply.to_vec());
+                }
+                payload_type::DIAGNOSTIC_MESSAGE_NEG_ACK => {
+                    if resp.payload.len() >= 4 {
+                        let ack_sa = u16::from_be_bytes([resp.payload[0], resp.payload[1]]);
+                        let ack_ta = u16::from_be_bytes([resp.payload[2], resp.payload[3]]);
+                        if ack_sa != target_addr || ack_ta != self.tester_addr {
+                            continue;
+                        }
+                    }
+                    let code = resp.payload.get(4).copied().unwrap_or(0xFF);
+                    return Err(AsyncDoipError::DiagnosticNack(code));
+                }
+                payload_type::GENERIC_NACK => {
+                    let code = resp.payload.first().copied().unwrap_or(0xFF);
+                    return Err(AsyncDoipError::GenericNack(code));
+                }
+                other => return Err(AsyncDoipError::UnexpectedPayloadType(other)),
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` async ISO 13400-2 DoIP client over any [`AsyncByteStream`].
+///
+/// Implements [`AsyncDiagnosticBus`] so all CANopy async scanners, garage pollers,
+/// and comfort workflows run natively over DoIP with zero `std` and zero runtime lock-in.
+///
+/// Supply a runtime-independent [`AsyncDelay`] via [`Self::with_delay`] and
+/// [`Self::with_response_timeout_us`] to bound diagnostic response waits (returning
+/// [`AsyncDoipError::NoResponse`] when an ACKed target ECU does not reply).
+pub struct AsyncDoipClient<S, D = NoopDelay> {
+    io: DoipIo<S>,
+    delay: D,
+    gateway_addr: Option<u16>,
+    routing_active: bool,
+    logical_addr_offset: u16,
+    response_timeout_us: Option<u32>,
+}
+
+impl<S> AsyncDoipClient<S, NoopDelay> {
+    /// Create a new unactivated DoIP client wrapping `stream` with tester logical address
+    /// `tester_addr` (ISO 13400-2 standard external test equipment range: `0x0E00..=0x0EFF`,
+    /// commonly `0x0E80`).
+    pub const fn new(stream: S, tester_addr: u16) -> Self {
+        Self::with_delay(stream, NoopDelay, tester_addr)
+    }
+}
+
+impl<S, D> AsyncDoipClient<S, D> {
+    /// Create a new unactivated DoIP client with a custom runtime-independent [`AsyncDelay`]
+    /// for bounded diagnostic response waits via [`Self::with_response_timeout_us`].
+    pub const fn with_delay(stream: S, delay: D, tester_addr: u16) -> Self {
+        Self {
+            io: DoipIo {
+                stream,
+                tester_addr,
+                max_payload_bytes: DEFAULT_MAX_DOIP_PAYLOAD_BYTES,
+                rx_buf: Vec::new(),
+            },
+            delay,
+            gateway_addr: None,
+            routing_active: false,
+            logical_addr_offset: 0x0000,
+            response_timeout_us: None,
+        }
+    }
+
+    /// Optional bitmask ORed with 11-bit CAN IDs when mapping [`CanId::Standard`] in
+    /// [`AsyncDiagnosticBus::exchange_pdu`] (e.g. `0x1000` for JLR/Volvo/VAG `0x1726` addressing).
+    pub const fn with_logical_addr_offset(mut self, offset: u16) -> Self {
+        self.logical_addr_offset = offset;
+        self
+    }
+
+    /// Configure the maximum accepted DoIP frame payload size in bytes.
+    pub fn with_max_payload_bytes(mut self, limit: usize) -> Self {
+        self.io.max_payload_bytes = limit.max(64);
+        self
+    }
+
+    /// Configure an optional per-exchange response timeout in microseconds (enforced via `delay`).
+    ///
+    /// When set, if a gateway ACKs a diagnostic request (or fails to respond) within `timeout_us`,
+    /// [`Self::exchange_uds`] returns `Err(AsyncDoipError::NoResponse)` without losing stream sync.
+    pub const fn with_response_timeout_us(mut self, timeout_us: Option<u32>) -> Self {
+        self.response_timeout_us = timeout_us;
+        self
+    }
+
+    pub const fn tester_addr(&self) -> u16 {
+        self.io.tester_addr
+    }
+
+    pub const fn gateway_addr(&self) -> Option<u16> {
+        self.gateway_addr
+    }
+
+    pub const fn is_routing_active(&self) -> bool {
+        self.routing_active
+    }
+
+    pub const fn response_timeout_us(&self) -> Option<u32> {
+        self.response_timeout_us
+    }
+
+    pub fn stream(&self) -> &S {
+        &self.io.stream
+    }
+
+    pub fn stream_mut(&mut self) -> &mut S {
+        &mut self.io.stream
+    }
+
+    pub fn delay(&self) -> &D {
+        &self.delay
+    }
+
+    pub fn delay_mut(&mut self) -> &mut D {
+        &mut self.delay
+    }
+
+    pub fn into_inner(self) -> S {
+        self.io.stream
+    }
+
+    fn map_can_id_to_logical(&self, tx: CanId) -> u16 {
+        match tx {
+            CanId::Standard(0x7DF) => 0xE400,
+            CanId::Standard(id) => self.logical_addr_offset | id,
+            CanId::Extended(id) if id == CanId::OBD_FUNCTIONAL_29.raw() => 0xE400,
+            CanId::Extended(id) if (id & 0x00FF_0000) == 0x00DA_0000 => ((id >> 8) & 0xFF) as u16,
+            CanId::Extended(id) => (id & 0xFFFF) as u16,
+        }
+    }
+}
+
+impl<S: AsyncByteStream + Unpin> AsyncDoipClient<S, NoopDelay> {
+    /// Wrap `stream` and immediately perform ISO 13400-2 routing activation (`0x0005` -> `0x0006`).
+    pub async fn connect_and_activate(
+        stream: S,
+        tester_addr: u16,
+    ) -> Result<Self, AsyncDoipError<S::Error>> {
+        let mut client = Self::new(stream, tester_addr);
+        client.activate_routing().await?;
+        Ok(client)
+    }
+}
+
+impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDoipClient<S, D> {
+    /// Send one encoded ISO 13400-2 [`DoipFrame`] and flush the stream.
+    pub async fn send_frame(&mut self, frame: &DoipFrame) -> Result<(), AsyncDoipError<S::Error>> {
+        self.io.send_frame(frame).await
+    }
+
+    /// Receive one complete ISO 13400-2 [`DoipFrame`] (cancellation-safe across 1-byte fragmentation).
+    pub async fn recv_frame(&mut self) -> Result<DoipFrame, AsyncDoipError<S::Error>> {
+        self.io.recv_frame().await
+    }
+
     /// Send a DoIP Vehicle Identification Request (`0x0001`) and return the announcement frame.
     pub async fn identify_vehicle(&mut self) -> Result<DoipFrame, AsyncDoipError<S::Error>> {
-        self.send_frame(&DoipFrame::new(
-            payload_type::VEHICLE_ID_REQUEST,
-            Vec::new(),
-        ))
-        .await?;
-        let resp = self.recv_frame_handling_alive_check().await?;
+        self.io
+            .send_frame(&DoipFrame::new(
+                payload_type::VEHICLE_ID_REQUEST,
+                Vec::new(),
+            ))
+            .await?;
+        let resp = self.io.recv_frame_handling_alive_check().await?;
         match resp.payload_type {
             payload_type::VEHICLE_ANNOUNCEMENT => Ok(resp),
             payload_type::GENERIC_NACK => Err(AsyncDoipError::GenericNack(
@@ -412,16 +589,17 @@ impl<S: AsyncByteStream + Unpin> AsyncDoipClient<S> {
     /// Perform ISO 13400-2 Routing Activation (`0x0005` -> `0x0006`) and verify response code `0x10`.
     pub async fn activate_routing(&mut self) -> Result<DoipFrame, AsyncDoipError<S::Error>> {
         let mut payload = Vec::with_capacity(7);
-        payload.extend_from_slice(&self.tester_addr.to_be_bytes());
+        payload.extend_from_slice(&self.io.tester_addr.to_be_bytes());
         payload.push(0x00); // Default activation type
         payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // Reserved ISO bytes
-        self.send_frame(&DoipFrame::new(
-            payload_type::ROUTING_ACTIVATION_REQUEST,
-            payload,
-        ))
-        .await?;
+        self.io
+            .send_frame(&DoipFrame::new(
+                payload_type::ROUTING_ACTIVATION_REQUEST,
+                payload,
+            ))
+            .await?;
 
-        let resp = self.recv_frame_handling_alive_check().await?;
+        let resp = self.io.recv_frame_handling_alive_check().await?;
         match resp.payload_type {
             payload_type::ROUTING_ACTIVATION_RESPONSE => {
                 let code = resp.payload.get(4).copied().unwrap_or(0xFF);
@@ -444,73 +622,45 @@ impl<S: AsyncByteStream + Unpin> AsyncDoipClient<S> {
     }
 
     /// Send one UDS/OBD-II PDU wrapped in a DoIP `DIAGNOSTIC_MESSAGE` (`0x8001`), verify the
-    /// gateway's `DIAGNOSTIC_MESSAGE_POS_ACK` (`0x8002`), skip any intermediate UDS
-    /// `0x7F <sid> 0x78` (`ResponsePending`) frames, and return the target ECU's UDS reply.
+    /// gateway's `DIAGNOSTIC_MESSAGE_POS_ACK` (`0x8002`), validate reply logical addresses
+    /// (`TA == tester_addr`, and `SA == target_addr` for physical requests), skip any intermediate
+    /// UDS `0x7F <sid> 0x78` (`ResponsePending`) frames, and return the target ECU's UDS reply.
+    ///
+    /// When [`Self::with_response_timeout_us`] is configured, waiting for ACK + diagnostic reply
+    /// is bounded by a single runtime-independent deadline returning `Err(AsyncDoipError::NoResponse)`.
     pub async fn exchange_uds(
         &mut self,
         target_addr: u16,
         uds: &[u8],
     ) -> Result<Vec<u8>, AsyncDoipError<S::Error>> {
         let mut payload = Vec::with_capacity(4 + uds.len());
-        payload.extend_from_slice(&self.tester_addr.to_be_bytes());
+        payload.extend_from_slice(&self.io.tester_addr.to_be_bytes());
         payload.extend_from_slice(&target_addr.to_be_bytes());
         payload.extend_from_slice(uds);
-        self.send_frame(&DoipFrame::new(payload_type::DIAGNOSTIC_MESSAGE, payload))
+        self.io
+            .send_frame(&DoipFrame::new(payload_type::DIAGNOSTIC_MESSAGE, payload))
             .await?;
 
-        // Wait for the gateway's ACK (`0x8002`/`0x8003`), draining any late secondary
-        // `DIAGNOSTIC_MESSAGE` (`0x8001`) frames left over from a prior functional (`0xE400`) broadcast.
-        loop {
-            let ack = self.recv_frame_handling_alive_check().await?;
-            match ack.payload_type {
-                payload_type::DIAGNOSTIC_MESSAGE_POS_ACK => break,
-                payload_type::DIAGNOSTIC_MESSAGE => continue,
-                payload_type::DIAGNOSTIC_MESSAGE_NEG_ACK => {
-                    let code = ack.payload.get(4).copied().unwrap_or(0xFF);
-                    return Err(AsyncDoipError::DiagnosticNack(code));
-                }
-                payload_type::GENERIC_NACK => {
-                    let code = ack.payload.first().copied().unwrap_or(0xFF);
-                    return Err(AsyncDoipError::GenericNack(code));
-                }
-                other => return Err(AsyncDoipError::UnexpectedPayloadType(other)),
-            }
-        }
-
         let req_sid = uds.first().copied();
-        let mut pending_seen: u8 = 0;
-        loop {
-            let resp = self.recv_frame_handling_alive_check().await?;
-            match resp.payload_type {
-                payload_type::DIAGNOSTIC_MESSAGE => {
-                    if resp.payload.len() < 4 {
-                        return Err(AsyncDoipError::MalformedDiagnosticMessage);
-                    }
-                    let reply = &resp.payload[4..];
-                    if req_sid.is_some_and(|sid| is_response_pending(reply) && reply[1] == sid) {
-                        pending_seen = pending_seen.saturating_add(1);
-                        if pending_seen > MAX_DOIP_PENDING_RESPONSES {
-                            return Err(AsyncDoipError::TooManyPendingResponses);
-                        }
-                        continue;
-                    }
-                    return Ok(reply.to_vec());
-                }
-                payload_type::DIAGNOSTIC_MESSAGE_NEG_ACK => {
-                    let code = resp.payload.get(4).copied().unwrap_or(0xFF);
-                    return Err(AsyncDoipError::DiagnosticNack(code));
-                }
-                payload_type::GENERIC_NACK => {
-                    let code = resp.payload.first().copied().unwrap_or(0xFF);
-                    return Err(AsyncDoipError::GenericNack(code));
-                }
-                other => return Err(AsyncDoipError::UnexpectedPayloadType(other)),
+        let io = &mut self.io;
+        let delay = &mut self.delay;
+        let wait_exchange = async {
+            io.await_diagnostic_ack(target_addr).await?;
+            io.await_diagnostic_reply(target_addr, req_sid).await
+        };
+
+        if let Some(us) = self.response_timeout_us {
+            match with_timeout(wait_exchange, delay.delay_us(us)).await {
+                Ok(res) => res,
+                Err(_) => Err(AsyncDoipError::NoResponse),
             }
+        } else {
+            wait_exchange.await
         }
     }
 }
 
-impl<S: AsyncByteStream + Unpin> AsyncDiagnosticBus for AsyncDoipClient<S> {
+impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for AsyncDoipClient<S, D> {
     type Error = AsyncDoipError<S::Error>;
 
     async fn exchange_pdu(
@@ -1077,5 +1227,241 @@ mod tests {
         let reply = block_on(client.exchange_uds(0x1726, &[0x22, 0xF1, 0x90])).unwrap();
         assert_eq!(reply, vec![0x62, 0xF1, 0x90, b'O', b'K']);
         assert_eq!(client.stream().alive_check_responses, 1);
+    }
+
+    #[test]
+    fn async_doip_client_filters_mismatched_logical_addresses_and_allows_functional_responders() {
+        use core::{
+            future::Future,
+            task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+        };
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+                RawWaker::new(ptr, &VTABLE)
+            }
+            unsafe fn wake_fn(_ptr: *const ()) {}
+            unsafe fn drop_fn(_ptr: *const ()) {}
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone_fn, wake_fn, wake_fn, drop_fn);
+            let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = core::pin::pin!(fut);
+            for _ in 0..10_000 {
+                if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                    return out;
+                }
+            }
+            panic!("future stalled");
+        }
+
+        struct DelayedReplyStream {
+            in_buf: Vec<u8>,
+            out_buf: VecDeque<u8>,
+        }
+
+        impl AsyncByteStream for DelayedReplyStream {
+            type Error = core::convert::Infallible;
+
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                if self.out_buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                let take = buf.len().min(self.out_buf.len()).min(3);
+                for slot in &mut buf[..take] {
+                    *slot = self.out_buf.pop_front().unwrap();
+                }
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                self.in_buf.extend_from_slice(buf);
+                while let Some((frame, consumed)) = DoipFrame::decode(&self.in_buf) {
+                    self.in_buf.drain(..consumed);
+                    match frame.payload_type {
+                        payload_type::ROUTING_ACTIVATION_REQUEST => {
+                            self.out_buf.extend(
+                                DoipFrame::new(
+                                    payload_type::ROUTING_ACTIVATION_RESPONSE,
+                                    vec![0x0E, 0x80, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00],
+                                )
+                                .encode(),
+                            );
+                        }
+                        payload_type::DIAGNOSTIC_MESSAGE => {
+                            let dst = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
+                            if dst == 0x1726 {
+                                // BCM ACK followed by:
+                                // 1) delayed ECM 0x17E0 DTC reply (wrong SA)
+                                // 2) wrong tester 0x0E81 reply (wrong TA)
+                                // 3) genuine BCM 0x1726 -> 0x0E80 reply
+                                for f in [
+                                    DoipFrame::new(
+                                        payload_type::DIAGNOSTIC_MESSAGE_POS_ACK,
+                                        vec![0x17, 0x26, 0x0E, 0x80, 0x00],
+                                    ),
+                                    DoipFrame::new(
+                                        payload_type::DIAGNOSTIC_MESSAGE,
+                                        vec![
+                                            0x17, 0xE0, 0x0E, 0x80, 0x59, 0x02, 0xFF, 0x01, 0x00,
+                                            0x00, 0x08,
+                                        ],
+                                    ),
+                                    DoipFrame::new(
+                                        payload_type::DIAGNOSTIC_MESSAGE,
+                                        vec![
+                                            0x17, 0x26, 0x0E, 0x81, 0x59, 0x02, 0xFF, 0x99, 0x99,
+                                            0x00, 0x08,
+                                        ],
+                                    ),
+                                    DoipFrame::new(
+                                        payload_type::DIAGNOSTIC_MESSAGE,
+                                        vec![
+                                            0x17, 0x26, 0x0E, 0x80, 0x59, 0x02, 0xAF, 0xB1, 0x23,
+                                            0x00, 0x09,
+                                        ],
+                                    ),
+                                ] {
+                                    self.out_buf.extend(f.encode());
+                                }
+                            } else if dst == 0xE400 {
+                                // Functional broadcast ACK followed by physical ECM 0x17E0 responder
+                                for f in [
+                                    DoipFrame::new(
+                                        payload_type::DIAGNOSTIC_MESSAGE_POS_ACK,
+                                        vec![0xE4, 0x00, 0x0E, 0x80, 0x00],
+                                    ),
+                                    DoipFrame::new(
+                                        payload_type::DIAGNOSTIC_MESSAGE,
+                                        vec![
+                                            0x17, 0xE0, 0x0E, 0x80, 0x41, 0x00, 0xBE, 0x3F, 0xA8,
+                                            0x13,
+                                        ],
+                                    ),
+                                ] {
+                                    self.out_buf.extend(f.encode());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let stream = DelayedReplyStream {
+            in_buf: Vec::new(),
+            out_buf: VecDeque::new(),
+        };
+        let mut client = block_on(AsyncDoipClient::connect_and_activate(stream, 0x0E80)).unwrap();
+
+        // Physical BCM query ignores delayed ECM reply & wrong-tester reply and returns BCM's own DTC!
+        let bcm = block_on(client.exchange_uds(0x1726, &[0x19, 0x02, 0xAF])).unwrap();
+        assert_eq!(bcm, vec![0x59, 0x02, 0xAF, 0xB1, 0x23, 0x00, 0x09]);
+
+        // Functional 0xE400 query accepts physical ECM 0x17E0 responder addressed to tester 0x0E80!
+        let func = block_on(client.exchange_uds(0xE400, &[0x01, 0x00])).unwrap();
+        assert_eq!(func, vec![0x41, 0x00, 0xBE, 0x3F, 0xA8, 0x13]);
+    }
+
+    #[test]
+    fn async_doip_client_times_out_unfitted_ecu_and_scan_dtcs_continues() {
+        use core::{
+            future::{Future, poll_fn},
+            task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+        };
+
+        use crate::async_garage::{DtcScanTarget, scan_dtcs_async};
+
+        struct PollBudgetDelay {
+            polls_before_expire: usize,
+            delays_started: usize,
+        }
+
+        impl AsyncDelay for PollBudgetDelay {
+            fn delay_us(&mut self, _us: u32) -> impl Future<Output = ()> + '_ {
+                self.delays_started += 1;
+                let mut remaining = self.polls_before_expire;
+                poll_fn(move |cx| {
+                    if remaining > 0 {
+                        remaining -= 1;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+            }
+        }
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+                RawWaker::new(ptr, &VTABLE)
+            }
+            unsafe fn wake_fn(_ptr: *const ()) {}
+            unsafe fn drop_fn(_ptr: *const ()) {}
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone_fn, wake_fn, wake_fn, drop_fn);
+            let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = core::pin::pin!(fut);
+            for _ in 0..50_000 {
+                if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                    return out;
+                }
+            }
+            panic!("future stalled");
+        }
+
+        // Query JLR gateway with unfitted 0x7A0 sandwiched between ECM (0x7E0) and BCM (0x726)!
+        let gw = VirtualDoipGateway::new(build_brand_vehicle(Brand::Jlr));
+        let stream = AsyncVirtualDoipStream::new(gw)
+            .with_max_read_chunk(8)
+            .with_pending_per_io(1);
+        let delay = PollBudgetDelay {
+            polls_before_expire: 32,
+            delays_started: 0,
+        };
+        let mut client = AsyncDoipClient::with_delay(stream, delay, 0x0E80)
+            .with_logical_addr_offset(0x1000)
+            .with_response_timeout_us(Some(250_000));
+
+        // Direct query to unfitted 0x7A0 (ACKed by gateway, no ECU reply) returns NoResponse!
+        let unfitted = block_on(client.exchange_pdu(
+            CanId::Standard(0x7A0),
+            Some(CanId::Standard(0x7A8)),
+            &[0x19, 0x02, 0xFF],
+        ));
+        assert_eq!(unfitted, Err(AsyncDoipError::NoResponse));
+
+        // Multi-ECU scan marks 0x7A0 offline and continues to read BCM's 4 DTCs cleanly!
+        let targets = [
+            DtcScanTarget::normal_11("ECM", 0x7E0, 0x7E8),
+            DtcScanTarget::normal_11("Unfitted-7A0", 0x7A0, 0x7A8),
+            DtcScanTarget::normal_11("BCM", 0x726, 0x72E),
+        ];
+        let report = block_on(scan_dtcs_async(&mut client, &targets)).unwrap();
+        assert_eq!(report.online_ecus, 2);
+        assert!(report.ecus[0].online);
+        assert!(!report.ecus[1].online);
+        assert!(report.ecus[2].online);
+        assert_eq!(report.ecus[2].dtcs.len(), 4);
+        assert!(client.delay().delays_started >= 4);
     }
 }
