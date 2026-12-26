@@ -423,6 +423,10 @@ where
         buf.truncate(len);
         Ok(buf)
     }
+
+    fn is_no_response_error(&self, err: &Self::Error) -> bool {
+        matches!(err, AsyncIsoTpError::Timeout)
+    }
 }
 
 const fn is_response_pending(pdu: &[u8], req_sid: u8) -> bool {

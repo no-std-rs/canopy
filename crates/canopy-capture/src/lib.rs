@@ -4,11 +4,13 @@
 
 extern crate alloc;
 
+pub mod async_scanner;
 pub mod diff;
 pub mod protocol;
 pub mod scanner;
 pub mod snapshot;
 
+pub use async_scanner::{AsyncCanopyScanner, AsyncScanError};
 pub use diff::{SessionDiff, diff_snapshots};
 pub use protocol::{
     DiagnosticBus, clear_ecu_dtcs, close_diagnostic_session, describe_unexpected_reply,

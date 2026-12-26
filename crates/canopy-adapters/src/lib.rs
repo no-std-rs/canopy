@@ -24,16 +24,23 @@ pub use async_ble_gatt::{
     AsyncBleElm327Error, AsyncBleGattElm327, AsyncBleGattStream, BleElm327Profile, BleGattError,
     BleGattHandles, LengthPrefixedAttDatagram, PacketizedStreamDatagram,
 };
-pub use async_elm327::{AsyncElm327Client, AsyncElm327Error};
+pub use async_elm327::{
+    AsyncElm327Client, AsyncElm327Error, parse_elm327_ath0_without_echo, select_elm327_ath0_reply,
+};
 pub use async_emu::{AsyncEmuError, AsyncVehicleEmulatorBus, AsyncVirtualElm327Stream};
 pub use async_garage::{
-    AsyncComfortError, AsyncGarageError, AsyncSafetySnapshot, ComfortApplyResult, ComfortReading,
-    GaragePollOptions, GaragePollReport, GarageReading, apply_comfort_setting,
-    apply_comfort_setting_by_name, poll_garage_signals, poll_garage_signals_slice,
-    poll_garage_signals_with_options, read_comfort_all, verify_parked_safety_async,
+    AsyncComfortError, AsyncDtcScanError, AsyncGarageError, AsyncSafetySnapshot,
+    ComfortApplyResult, ComfortReading, DecodedDtcEntry, DtcProtocolUsed, DtcScanReport,
+    DtcScanTarget, EcuDtcScanResult, GaragePollOptions, GaragePollReport, GarageReading,
+    apply_comfort_setting, apply_comfort_setting_by_name, poll_garage_signals,
+    poll_garage_signals_slice, poll_garage_signals_with_options, read_comfort_all, scan_dtcs_async,
+    verify_parked_safety_async,
 };
 pub use discrepancy::{format_discrepancy_jsonl, format_elm_exchange_jsonl, format_trace_jsonl};
-pub use doip::{DoipFrame, VirtualDoipGateway};
+pub use doip::{
+    AsyncDoipClient, AsyncDoipError, AsyncVirtualDoipStream, DEFAULT_MAX_DOIP_PAYLOAD_BYTES,
+    DoipFrame, VirtualDoipGateway,
+};
 pub use elm327::{ElmExchangeRecord, VirtualElm327};
 pub use elm327_client::parse_elm327_ath0_response;
 #[cfg(feature = "std")]
