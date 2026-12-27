@@ -602,6 +602,11 @@ pub enum TimedElmError<E> {
     Timeout,
     /// None of the initialization AT commands received a valid ELM327 reply.
     InitNoResponse,
+    /// Bounded stream resynchronization or normal-mode restoration after a timeout failed.
+    ///
+    /// Treated as fatal by [`AsyncDiagnosticBus::is_no_response_error`] so subsequent ECUs are
+    /// never read over a desynchronized or extended-mode adapter stream.
+    ResyncFailed,
 }
 
 impl<E> From<AsyncElm327Error<E>> for TimedElmError<E> {
@@ -630,6 +635,8 @@ pub struct TimedElmBus<S, D> {
     delay: D,
     cmd_timeout_ms: u64,
     last_diag: Option<String>,
+    needs_resync: bool,
+    needs_normal_isotp_restore: bool,
 }
 
 impl<S, D> TimedElmBus<S, D> {
@@ -640,7 +647,15 @@ impl<S, D> TimedElmBus<S, D> {
             delay,
             cmd_timeout_ms,
             last_diag: None,
+            needs_resync: false,
+            needs_normal_isotp_restore: false,
         }
+    }
+
+    /// Returns `true` if a prior command timed out and stream resynchronization (and/or
+    /// normal ISO-TP mode restoration) is pending before the next exchange.
+    pub const fn needs_resync(&self) -> bool {
+        self.needs_resync
     }
 
     pub fn client(&self) -> &AsyncElm327Client<S> {
@@ -731,7 +746,129 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> TimedElmBus<S, D> {
             delay,
             cmd_timeout_ms: config.cmd_timeout_ms,
             last_diag: None,
+            needs_resync: false,
+            needs_normal_isotp_restore: false,
         })
+    }
+
+    fn mark_timeout(&mut self, extended_mode: bool) {
+        self.needs_resync = true;
+        if extended_mode {
+            self.needs_normal_isotp_restore = true;
+        }
+        self.client.reset_filter_cache();
+    }
+
+    /// Perform bounded stream resynchronization (and normal ISO-TP mode restoration if an
+    /// extended-addressing exchange timed out) before issuing another diagnostic command.
+    ///
+    /// Drains any buffered late ECU bytes, synchronizes on a fresh `ATE0` -> `OK` prompt
+    /// (retrying once if an in-progress search aborted with `STOPPED`/`?`), and restores
+    /// `ATCRA`/`ATAR`/`ATFCSM0`/`ATH0`/`ATCAF1`/`ATCFC1` when needed. Fails closed with
+    /// [`TimedElmError::ResyncFailed`] if recovery cannot complete within `cmd_timeout_ms`.
+    pub async fn resync(&mut self) -> Result<(), TimedElmError<S::Error>> {
+        if !self.needs_resync && !self.needs_normal_isotp_restore {
+            return Ok(());
+        }
+        let timeout_ms = self.cmd_timeout_ms.max(350);
+        let max_bytes = self.client.max_response_bytes;
+        let restore_normal = self.needs_normal_isotp_restore;
+
+        let resync_fut = async {
+            // 1. Non-blockingly drain any stale bytes already buffered on the stream.
+            {
+                let stream = self.client.stream_mut();
+                let mut drain_buf = [0u8; 256];
+                let mut drained = 0usize;
+                while drained < max_bytes {
+                    let step = core::future::poll_fn(|cx| {
+                        match core::pin::Pin::new(&mut *stream).poll_read(cx, &mut drain_buf) {
+                            core::task::Poll::Ready(res) => core::task::Poll::Ready(Some(res)),
+                            core::task::Poll::Pending => core::task::Poll::Ready(None),
+                        }
+                    })
+                    .await;
+                    match step {
+                        Some(Ok(0)) => return Err(()),
+                        Some(Ok(n)) => drained += n,
+                        Some(Err(_)) => return Err(()),
+                        None => break,
+                    }
+                }
+            }
+
+            // 2. Synchronize prompt boundary on `ATE0` -> `OK` (never repeats last CAN cmd).
+            let mut synced = false;
+            let mut acc = Vec::with_capacity(128);
+            let mut chunk = [0u8; 256];
+            for _attempt in 0..2 {
+                {
+                    let stream = self.client.stream_mut();
+                    stream.write_all(b"ATE0\r").await.map_err(|_| ())?;
+                    stream.flush().await.map_err(|_| ())?;
+                }
+                acc.clear();
+                loop {
+                    let n = self
+                        .client
+                        .stream_mut()
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|_| ())?;
+                    if n == 0 || acc.len().saturating_add(n) > max_bytes {
+                        return Err(());
+                    }
+                    acc.extend_from_slice(&chunk[..n]);
+                    if acc.last() == Some(&b'>') {
+                        let body = &acc[..acc.len() - 1];
+                        let seg_start = body
+                            .iter()
+                            .rposition(|&b| b == b'>')
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        let seg = String::from_utf8_lossy(&body[seg_start..]).to_ascii_uppercase();
+                        if seg.contains("OK") {
+                            synced = true;
+                            break;
+                        }
+                        if seg.contains("STOPPED") || seg.contains('?') {
+                            // `ATE0` aborted an in-progress bus search; retry once.
+                            break;
+                        }
+                        // Otherwise a late ECU reply prompt arrived ahead of `ATE0`'s `OK`;
+                        // keep reading without re-sending `ATE0`.
+                    }
+                }
+                if synced {
+                    break;
+                }
+            }
+            if !synced {
+                return Err(());
+            }
+
+            // 3. Restore normal ISO-TP framing if an extended-addressing exchange timed out.
+            if restore_normal {
+                for cmd in ["ATCRA", "ATAR", "ATFCSM0", "ATH0", "ATCAF1", "ATCFC1"] {
+                    self.client.send_raw(cmd).await.map_err(|_| ())?;
+                }
+            }
+            Ok(())
+        };
+
+        let result = with_timeout(resync_fut, delay_ms_chunks(&mut self.delay, timeout_ms)).await;
+        self.client.reset_filter_cache();
+        match result {
+            Ok(Ok(())) => {
+                self.needs_resync = false;
+                self.needs_normal_isotp_restore = false;
+                Ok(())
+            }
+            _ => {
+                self.last_diag = Some(String::from("elm-resync-failed"));
+                Err(TimedElmError::ResyncFailed)
+            }
+        }
     }
 
     /// Send one raw AT or hex command bounded by `timeout_ms`.
@@ -740,6 +877,7 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> TimedElmBus<S, D> {
         cmd: &str,
         timeout_ms: u64,
     ) -> Result<String, TimedElmError<S::Error>> {
+        self.resync().await?;
         match with_timeout(
             self.client.send_raw(cmd),
             delay_ms_chunks(&mut self.delay, timeout_ms),
@@ -748,7 +886,10 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> TimedElmBus<S, D> {
         {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(err)) => Err(TimedElmError::Elm(err)),
-            Err(_) => Err(TimedElmError::Timeout),
+            Err(_) => {
+                self.mark_timeout(false);
+                Err(TimedElmError::Timeout)
+            }
         }
     }
 }
@@ -762,6 +903,7 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for TimedElmB
         rx: Option<CanId>,
         payload: &[u8],
     ) -> Result<Vec<u8>, Self::Error> {
+        self.resync().await?;
         let timeout_ms = self.cmd_timeout_ms;
         match with_timeout(
             self.client.exchange_ath0(tx, rx, payload),
@@ -782,6 +924,7 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for TimedElmB
                 Err(TimedElmError::Elm(err))
             }
             Err(_) => {
+                self.mark_timeout(false);
                 self.last_diag = Some(format!("{:03X}: timeout", tx.raw()));
                 Err(TimedElmError::Timeout)
             }
@@ -795,6 +938,7 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for TimedElmB
         ext_addr: u8,
         payload: &[u8],
     ) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.resync().await?;
         let timeout_ms = self.cmd_timeout_ms;
         match with_timeout(
             self.client
@@ -812,6 +956,7 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for TimedElmB
                 Err(TimedElmError::Elm(err))
             }
             Err(_) => {
+                self.mark_timeout(true);
                 self.last_diag = Some(format!("{tx:03X}:{ext_addr:02X}: timeout"));
                 Err(TimedElmError::Timeout)
             }
@@ -826,6 +971,7 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for TimedElmB
         rx_ext: u8,
         payload: &[u8],
     ) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.resync().await?;
         let timeout_ms = self.cmd_timeout_ms;
         match with_timeout(
             self.client
@@ -843,6 +989,7 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for TimedElmB
                 Err(TimedElmError::Elm(err))
             }
             Err(_) => {
+                self.mark_timeout(true);
                 self.last_diag = Some(format!("{tx:03X}:{tx_ext:02X}: timeout"));
                 Err(TimedElmError::Timeout)
             }
@@ -850,6 +997,7 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for TimedElmB
     }
 
     async fn set_link_config(&mut self, link: LinkConfig) -> Result<(), Self::Error> {
+        self.resync().await?;
         let timeout_ms = self.cmd_timeout_ms;
         match with_timeout(
             self.client.set_link_config(link),
@@ -859,7 +1007,10 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for TimedElmB
         {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(TimedElmError::Elm(err)),
-            Err(_) => Err(TimedElmError::Timeout),
+            Err(_) => {
+                self.mark_timeout(false);
+                Err(TimedElmError::Timeout)
+            }
         }
     }
 
@@ -1210,6 +1361,198 @@ mod tests {
         ));
         assert_eq!(timed_out, Err(TimedElmError::Timeout));
         assert!(bus.is_no_response_error(&TimedElmError::Timeout));
+        assert!(bus.needs_resync());
         assert!(bus.last_diag().unwrap_or("").contains("timeout"));
+
+        // Next command resynchronizes cleanly on ATE0 -> OK and succeeds
+        let recovered = block_on(bus.exchange_pdu(
+            CanId::Standard(0x797),
+            Some(CanId::Standard(0x79A)),
+            &[0x22, 0x12, 0x1A],
+        ))
+        .unwrap();
+        assert_eq!(recovered, alloc::vec![0x62, 0x12, 0x1A, 0x00, 0x00]);
+        assert!(!bus.needs_resync());
+    }
+
+    #[test]
+    fn timed_elm_bus_discards_late_reply_and_restores_normal_mode_after_ext_timeout() {
+        struct CountdownDelay {
+            pending_polls: usize,
+        }
+
+        impl AsyncDelay for CountdownDelay {
+            fn delay_us(&mut self, _us: u32) -> impl Future<Output = ()> + '_ {
+                let mut rem = self.pending_polls;
+                core::future::poll_fn(move |_cx| {
+                    if rem == 0 {
+                        Poll::Ready(())
+                    } else {
+                        rem -= 1;
+                        Poll::Pending
+                    }
+                })
+            }
+        }
+
+        struct LateReplyAndModeStream {
+            rx_buf: VecDeque<u8>,
+            cmd_acc: Vec<u8>,
+            sent_cmds: Vec<String>,
+            ath1_enabled: bool,
+            atcaf0_enabled: bool,
+            active_header: String,
+            dead: bool,
+        }
+
+        impl AsyncByteStream for LateReplyAndModeStream {
+            type Error = core::convert::Infallible;
+
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                if self.rx_buf.is_empty() {
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(self.rx_buf.len());
+                for slot in &mut buf[..take] {
+                    *slot = self.rx_buf.pop_front().unwrap();
+                }
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                for &b in buf {
+                    if b == b'\r' {
+                        let cmd = String::from_utf8_lossy(&self.cmd_acc).into_owned();
+                        self.cmd_acc.clear();
+                        self.sent_cmds.push(cmd.clone());
+                        if self.dead {
+                            continue;
+                        }
+                        if let Some(hdr) = cmd.strip_prefix("ATSH") {
+                            self.active_header = String::from(hdr);
+                            self.rx_buf.extend(b"OK\r\r>");
+                            continue;
+                        }
+                        match cmd.as_str() {
+                            "ATH1" => {
+                                self.ath1_enabled = true;
+                                self.rx_buf.extend(b"OK\r\r>");
+                            }
+                            "ATH0" => {
+                                self.ath1_enabled = false;
+                                self.rx_buf.extend(b"OK\r\r>");
+                            }
+                            "ATCAF0" => {
+                                self.atcaf0_enabled = true;
+                                self.rx_buf.extend(b"OK\r\r>");
+                            }
+                            "ATCAF1" => {
+                                self.atcaf0_enabled = false;
+                                self.rx_buf.extend(b"OK\r\r>");
+                            }
+                            // ECU1 (`723`) times out on `1902FF`
+                            "1902FF" if self.active_header == "723" => {}
+                            // ECU2 (`707`) returns clean empty DTC list only when normal mode is active
+                            "1902FF" if self.active_header == "707" => {
+                                if self.ath1_enabled || self.atcaf0_enabled {
+                                    self.rx_buf.extend(b"727 03 59 02 FF\r\r>");
+                                } else {
+                                    self.rx_buf.extend(b"5902FF\r\r>");
+                                }
+                            }
+                            // Extended ISO-TP payload hangs after ATH1/ATCAF0/ATCFC0 were sent
+                            "4002210100000000" => {}
+                            _ => self.rx_buf.extend(b"OK\r\r>"),
+                        }
+                    } else {
+                        self.cmd_acc.push(b);
+                    }
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let stream = LateReplyAndModeStream {
+            rx_buf: VecDeque::new(),
+            cmd_acc: Vec::new(),
+            sent_cmds: Vec::new(),
+            ath1_enabled: false,
+            atcaf0_enabled: false,
+            active_header: String::new(),
+            dead: false,
+        };
+        let mut bus = TimedElmBus::new(
+            AsyncElm327Client::new_uninitialized(stream),
+            CountdownDelay { pending_polls: 4 },
+            500,
+        );
+
+        // 1. ECU1 (`723`) times out on `19 02 FF`, then a late DTC reply from ECU1 arrives on the wire.
+        let r1 = block_on(bus.exchange_pdu(
+            CanId::Standard(0x723),
+            Some(CanId::Standard(0x735)),
+            &[0x19, 0x02, 0xFF],
+        ));
+        assert_eq!(r1, Err(TimedElmError::Timeout));
+        assert!(bus.needs_resync());
+        // Inject ECU1's late reply containing C1A16 AFTER the timeout fired.
+        bus.stream_mut().rx_buf.extend(b"5902FF5A160009\r\r>");
+
+        // 2. ECU2 (`707`) MUST NOT receive ECU1's late DTCs; resync discards the late reply first!
+        let r2 = block_on(bus.exchange_pdu(
+            CanId::Standard(0x707),
+            Some(CanId::Standard(0x727)),
+            &[0x19, 0x02, 0xFF],
+        ))
+        .unwrap();
+        assert_eq!(r2, alloc::vec![0x59, 0x02, 0xFF]);
+
+        // 3. Extended-addressing exchange times out AFTER ATH1 + ATCAF0 + ATCFC0 were sent.
+        let r3 = block_on(bus.exchange_extended_pdu(0x750, 0x758, 0x40, &[0x21, 0x01]));
+        assert_eq!(r3, Err(TimedElmError::Timeout));
+        assert!(bus.stream().ath1_enabled);
+        assert!(bus.stream().atcaf0_enabled);
+
+        // 4. Subsequent normal exchange MUST restore ATH0 + ATCAF1 + ATCFC1 before querying ECU2!
+        let r4 = block_on(bus.exchange_pdu(
+            CanId::Standard(0x707),
+            Some(CanId::Standard(0x727)),
+            &[0x19, 0x02, 0xFF],
+        ))
+        .unwrap();
+        assert!(!bus.stream().ath1_enabled);
+        assert!(!bus.stream().atcaf0_enabled);
+        assert_eq!(r4, alloc::vec![0x59, 0x02, 0xFF]);
+
+        // 5. If adapter dies and resync fails after a timeout, error is ResyncFailed (fatal!).
+        let r5 = block_on(bus.exchange_pdu(
+            CanId::Standard(0x723),
+            Some(CanId::Standard(0x735)),
+            &[0x19, 0x02, 0xFF],
+        ));
+        assert_eq!(r5, Err(TimedElmError::Timeout));
+        bus.stream_mut().dead = true;
+        let r6 = block_on(bus.exchange_pdu(
+            CanId::Standard(0x707),
+            Some(CanId::Standard(0x727)),
+            &[0x19, 0x02, 0xFF],
+        ));
+        assert_eq!(r6, Err(TimedElmError::ResyncFailed));
+        assert!(!bus.is_no_response_error(&TimedElmError::ResyncFailed));
     }
 }

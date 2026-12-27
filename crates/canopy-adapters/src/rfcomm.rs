@@ -229,11 +229,18 @@ pub struct DlciStats {
     pub tx_frames: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DlciPhase {
+    Opening,
+    Open,
+    Closing,
+}
+
 #[derive(Clone, Debug)]
 struct DlciState {
     dlci: u8,
     channel: u8,
-    open: bool,
+    phase: DlciPhase,
     pending_client_sabm: bool,
     mtu: u16,
     credit_flow: bool,
@@ -249,7 +256,7 @@ impl DlciState {
         Self {
             dlci,
             channel: dlci_to_channel(dlci),
-            open: false,
+            phase: DlciPhase::Opening,
             pending_client_sabm: false,
             mtu: DEFAULT_RFCOMM_MTU,
             credit_flow: false,
@@ -259,6 +266,10 @@ impl DlciState {
             rx_frames: 0,
             tx_frames: 0,
         }
+    }
+
+    const fn is_open(&self) -> bool {
+        matches!(self.phase, DlciPhase::Open)
     }
 }
 
@@ -337,7 +348,7 @@ impl L2capRfcommMultiplexer {
     pub fn open_dlcis(&self) -> Vec<u8> {
         self.dlcis
             .values()
-            .filter(|s| s.open)
+            .filter(|s| s.is_open())
             .map(|s| s.dlci)
             .collect()
     }
@@ -351,7 +362,7 @@ impl L2capRfcommMultiplexer {
         Some(DlciStats {
             dlci: s.dlci,
             channel: s.channel,
-            open: s.open,
+            open: s.is_open(),
             mtu: s.mtu,
             credit_flow: s.credit_flow,
             tx_credits: s.tx_credits,
@@ -396,6 +407,7 @@ impl L2capRfcommMultiplexer {
             .dlcis
             .entry(dlci)
             .or_insert_with(|| DlciState::new(dlci));
+        state.phase = DlciPhase::Opening;
         state.mtu = eff_mtu;
         state.pending_client_sabm = true;
 
@@ -420,7 +432,7 @@ impl L2capRfcommMultiplexer {
     /// per-DLCI credit-based flow control.
     pub fn send_data(&mut self, dlci: u8, data: &[u8]) -> Result<(), &'static str> {
         let state = self.dlcis.get_mut(&dlci).ok_or("rfcomm-dlci-unknown")?;
-        if !state.open {
+        if !state.is_open() {
             return Err("rfcomm-dlci-not-open");
         }
         let chunk_len = usize::from(state.mtu.clamp(23, MAX_RFCOMM_MTU));
@@ -437,7 +449,8 @@ impl L2capRfcommMultiplexer {
     /// Close a single `dlci` (`DISC`) without affecting other open DLCIs.
     pub fn close_channel(&mut self, dlci: u8) {
         if let Some(s) = self.dlcis.get_mut(&dlci) {
-            s.open = false;
+            s.phase = DlciPhase::Closing;
+            s.pending_client_sabm = false;
             s.tx_queue.clear();
         }
         self.outgoing
@@ -477,7 +490,7 @@ impl L2capRfcommMultiplexer {
                                 .dlcis
                                 .entry(dlci)
                                 .or_insert_with(|| DlciState::new(dlci));
-                            state.open = true;
+                            state.phase = DlciPhase::Open;
                             (state.mtu, state.credit_flow)
                         };
                         self.outgoing
@@ -500,23 +513,36 @@ impl L2capRfcommMultiplexer {
                         self.mux_open = true;
                         events.push(RfcommMuxEvent::MuxOpened);
                     }
-                } else if let Some(state) = self.dlcis.get_mut(&dlci)
-                    && !state.open
-                {
-                    state.open = true;
-                    state.pending_client_sabm = false;
-                    let ch = state.channel;
-                    let mtu = state.mtu;
-                    let cf = state.credit_flow;
-                    let msc = [MCC_MSC_CMD, 0x05, (dlci << 2) | 0x03, 0x8D];
-                    self.outgoing
-                        .push_back(encode_uih(self.role, 0, None, &msc));
-                    events.push(RfcommMuxEvent::ChannelOpened {
-                        dlci,
-                        channel: ch,
-                        mtu,
-                        credit_flow: cf,
-                    });
+                } else if let Some(phase) = self.dlcis.get(&dlci).map(|s| s.phase) {
+                    match phase {
+                        DlciPhase::Opening => {
+                            if let Some(state) = self.dlcis.get_mut(&dlci) {
+                                state.phase = DlciPhase::Open;
+                                state.pending_client_sabm = false;
+                                let ch = state.channel;
+                                let mtu = state.mtu;
+                                let cf = state.credit_flow;
+                                let msc = [MCC_MSC_CMD, 0x05, (dlci << 2) | 0x03, 0x8D];
+                                self.outgoing
+                                    .push_back(encode_uih(self.role, 0, None, &msc));
+                                events.push(RfcommMuxEvent::ChannelOpened {
+                                    dlci,
+                                    channel: ch,
+                                    mtu,
+                                    credit_flow: cf,
+                                });
+                            }
+                        }
+                        DlciPhase::Closing => {
+                            let ch = self
+                                .dlcis
+                                .remove(&dlci)
+                                .map(|s| s.channel)
+                                .unwrap_or_else(|| dlci_to_channel(dlci));
+                            events.push(RfcommMuxEvent::ChannelClosed { dlci, channel: ch });
+                        }
+                        DlciPhase::Open => {}
+                    }
                 }
             }
             CTRL_DM => {
@@ -538,7 +564,7 @@ impl L2capRfcommMultiplexer {
                     let closed: Vec<(u8, u8)> = self
                         .dlcis
                         .values()
-                        .filter(|s| s.open)
+                        .filter(|s| s.is_open())
                         .map(|s| (s.dlci, s.channel))
                         .collect();
                     self.dlcis.clear();
@@ -568,7 +594,7 @@ impl L2capRfcommMultiplexer {
                         if let Some(c) = credits {
                             state.tx_credits = state.tx_credits.saturating_add(u32::from(c));
                         }
-                        if !payload.is_empty() && state.open {
+                        if !payload.is_empty() && state.is_open() {
                             state.rx_frames = state.rx_frames.saturating_add(1);
                             emit_data = Some(state.channel);
                             if state.credit_flow {
@@ -613,7 +639,7 @@ impl L2capRfcommMultiplexer {
         let Some(state) = self.dlcis.get_mut(&dlci) else {
             return false;
         };
-        if !state.open {
+        if !state.is_open() {
             return false;
         }
         while let Some(front) = state.tx_queue.front() {
@@ -858,5 +884,31 @@ mod tests {
         assert!(ce2.iter().any(
             |e| matches!(e, RfcommMuxEvent::ChannelRejected { dlci, .. } if *dlci == bad_dlci)
         ));
+
+        // Closing an open channel via DISC -> UA must emit ChannelClosed (NOT ChannelOpened)
+        // and reject subsequent send_data calls.
+        client.close_channel(2);
+        let (ce_close, se_close) = pump_pair(&mut client, &mut server);
+        assert!(ce_close.iter().any(|e| matches!(
+            e,
+            RfcommMuxEvent::ChannelClosed {
+                dlci: 2,
+                channel: 1
+            }
+        )));
+        assert!(
+            !ce_close
+                .iter()
+                .any(|e| matches!(e, RfcommMuxEvent::ChannelOpened { dlci: 2, .. }))
+        );
+        assert!(se_close.iter().any(|e| matches!(
+            e,
+            RfcommMuxEvent::ChannelClosed {
+                dlci: 2,
+                channel: 1
+            }
+        )));
+        assert!(client.open_dlcis().is_empty());
+        assert!(client.send_data(2, b"after-close").is_err());
     }
 }

@@ -532,8 +532,29 @@ impl NonBlockingFdStream {
         Self::connect_tcp_v4(ip, port, timeout_ms, reactor).await
     }
 
+    fn baud_to_speed(baud: u32) -> Result<libc::speed_t, LinuxIoError> {
+        match baud {
+            9_600 => Ok(libc::B9600),
+            19_200 => Ok(libc::B19200),
+            38_400 => Ok(libc::B38400),
+            57_600 => Ok(libc::B57600),
+            115_200 => Ok(libc::B115200),
+            230_400 => Ok(libc::B230400),
+            460_800 => Ok(libc::B460800),
+            500_000 => Ok(libc::B500000),
+            576_000 => Ok(libc::B576000),
+            921_600 => Ok(libc::B921600),
+            1_000_000 => Ok(libc::B1000000),
+            1_500_000 => Ok(libc::B1500000),
+            2_000_000 => Ok(libc::B2000000),
+            _ => Err(LinuxIoError::InvalidInput("unsupported serial baud rate")),
+        }
+    }
+
     /// Open a Linux serial device (`/dev/ttyUSB0`, `/dev/rfcomm0`, PTY, etc.) in raw
     /// `O_NONBLOCK` mode at `baud`.
+    ///
+    /// Returns [`LinuxIoError::InvalidInput`] if `baud` is not a supported standard rate.
     pub fn open_serial(
         path: &str,
         baud: u32,
@@ -542,6 +563,7 @@ impl NonBlockingFdStream {
         if path.contains('\0') {
             return Err(LinuxIoError::InvalidInput("serial path contains NUL"));
         }
+        let speed = Self::baud_to_speed(baud)?;
         let mut cpath = Vec::with_capacity(path.len() + 1);
         cpath.extend_from_slice(path.as_bytes());
         cpath.push(0);
@@ -557,17 +579,8 @@ impl NonBlockingFdStream {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let mut tio: libc::termios = unsafe { mem::zeroed() };
         if unsafe { libc::tcgetattr(raw, &mut tio) } == 0 {
-            unsafe { libc::cfmakeraw(&mut tio) };
-            let speed = match baud {
-                9_600 => libc::B9600,
-                19_200 => libc::B19200,
-                38_400 => libc::B38400,
-                57_600 => libc::B57600,
-                230_400 => libc::B230400,
-                460_800 => libc::B460800,
-                _ => libc::B115200,
-            };
             unsafe {
+                libc::cfmakeraw(&mut tio);
                 libc::cfsetispeed(&mut tio, speed);
                 libc::cfsetospeed(&mut tio, speed);
                 libc::tcsetattr(raw, libc::TCSANOW, &tio);
@@ -1481,7 +1494,62 @@ impl AsyncByteStream for NonBlockingL2capRfcommStream {
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
-        self.poll_flush_tx()
+        loop {
+            match self.poll_flush_tx() {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+            let has_pending_mux_tx = self
+                .mux
+                .dlci_stats(self.dlci)
+                .is_some_and(|s| s.queued_tx_frames > 0);
+            if !has_pending_mux_tx {
+                return Poll::Ready(Ok(()));
+            }
+            // Application bytes are still queued in the multiplexer awaiting peer credits:
+            // process incoming L2CAP packets (preserving any interleaved RX data) until
+            // credits unblock TX or the socket would block.
+            let raw = self.fd.as_raw_fd();
+            let mut pkt = [0u8; 1024];
+            let n = unsafe { libc::read(raw, pkt.as_mut_ptr().cast(), pkt.len()) };
+            if n == 0 {
+                self.alive = false;
+                return Poll::Ready(Err(LinuxIoError::Closed));
+            }
+            if n < 0 {
+                let err = last_errno();
+                if err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EINTR {
+                    self.reactor.borrow_mut().want_read(raw);
+                    return Poll::Pending;
+                }
+                self.alive = false;
+                return Poll::Ready(Err(LinuxIoError::Os(err)));
+            }
+            let events = self.mux.feed_l2cap_packet(&pkt[..n as usize]);
+            let outgoing = self.mux.take_outgoing();
+            self.tx_queue.extend(outgoing);
+            let mut closed = false;
+            for ev in events {
+                match ev {
+                    RfcommMuxEvent::Data { dlci, payload, .. } if dlci == self.dlci => {
+                        self.rx_queue.extend(payload);
+                    }
+                    RfcommMuxEvent::MuxClosed => closed = true,
+                    RfcommMuxEvent::ChannelClosed { dlci, .. }
+                    | RfcommMuxEvent::ChannelRejected { dlci, .. }
+                        if dlci == self.dlci =>
+                    {
+                        closed = true;
+                    }
+                    _ => {}
+                }
+            }
+            if closed {
+                self.alive = false;
+                return Poll::Ready(Err(LinuxIoError::Closed));
+            }
+        }
     }
 }
 
@@ -1935,5 +2003,140 @@ mod tests {
             .expect("BLE future must complete")
             .expect("BLE ATT ELM327 exchange must succeed");
         assert!(reply.contains("ELM327"));
+    }
+
+    #[test]
+    fn nonblocking_rfcomm_flush_waits_for_peer_credits_and_delivers_queued_data() {
+        let mut sv = [-1i32; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let peer_fd = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let reactor = Rc::new(RefCell::new(PollReactor::new()));
+
+        let mut connect_fut = pin!(NonBlockingL2capRfcommStream::from_connected_fd(
+            client_fd,
+            1,
+            Rc::clone(&reactor),
+        ));
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut peer_mux = L2capRfcommMultiplexer::new_server(&[1]);
+        let mut buf = [0u8; 512];
+        let mut stream = None;
+        for _ in 0..40 {
+            if let Poll::Ready(res) = connect_fut.as_mut().poll(&mut cx) {
+                stream = Some(res.expect("rfcomm handshake"));
+                break;
+            }
+            let n = unsafe { libc::read(peer_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                let _ = peer_mux.feed_l2cap_packet(&buf[..n as usize]);
+                for pkt in peer_mux.take_outgoing() {
+                    let _ =
+                        unsafe { libc::write(peer_fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
+                }
+            }
+            if stream.is_none() && reactor.borrow().deadline_ms().is_some() {
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 15_000_000,
+                };
+                unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+            }
+        }
+        let mut rf = stream.expect("connected");
+        let initial_credits = rf.mux().dlci_stats(rf.dlci()).unwrap().tx_credits;
+        assert!(initial_credits > 0);
+
+        // Exhaust all initial peer credits without letting peer replenish yet, then queue 1 more frame.
+        for _ in 0..initial_credits {
+            assert!(matches!(
+                Pin::new(&mut rf).poll_write(&mut cx, b"X"),
+                Poll::Ready(Ok(1))
+            ));
+        }
+        assert_eq!(rf.mux().dlci_stats(rf.dlci()).unwrap().tx_credits, 0);
+
+        // This write is accepted into the multiplexer's credit-blocked per-DLCI queue.
+        assert!(matches!(
+            Pin::new(&mut rf).poll_write(&mut cx, b"QUEUED\r"),
+            Poll::Ready(Ok(7))
+        ));
+        assert_eq!(rf.mux().dlci_stats(rf.dlci()).unwrap().queued_tx_frames, 1);
+
+        // `poll_flush` MUST stay `Poll::Pending` while queued mux data awaits credits!
+        assert!(matches!(
+            Pin::new(&mut rf).poll_flush(&mut cx),
+            Poll::Pending
+        ));
+
+        // Let peer drain the first frames (triggering credit replenishment back to client).
+        let mut peer_received = Vec::new();
+        for _ in 0..16 {
+            let n = unsafe { libc::read(peer_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                for ev in peer_mux.feed_l2cap_packet(&buf[..n as usize]) {
+                    if let RfcommMuxEvent::Data {
+                        dlci: 2, payload, ..
+                    } = ev
+                    {
+                        peer_received.extend_from_slice(&payload);
+                    }
+                }
+                for pkt in peer_mux.take_outgoing() {
+                    let _ =
+                        unsafe { libc::write(peer_fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
+                }
+            }
+            if matches!(Pin::new(&mut rf).poll_flush(&mut cx), Poll::Ready(Ok(()))) {
+                break;
+            }
+        }
+        // Drain final unblocked frame on peer side.
+        for _ in 0..8 {
+            let n = unsafe { libc::read(peer_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                for ev in peer_mux.feed_l2cap_packet(&buf[..n as usize]) {
+                    if let RfcommMuxEvent::Data {
+                        dlci: 2, payload, ..
+                    } = ev
+                    {
+                        peer_received.extend_from_slice(&payload);
+                    }
+                }
+            }
+        }
+        assert_eq!(rf.mux().dlci_stats(rf.dlci()).unwrap().queued_tx_frames, 0);
+        assert!(peer_received.ends_with(b"QUEUED\r"));
+    }
+
+    #[test]
+    fn open_serial_rejects_unsupported_baud_rates() {
+        assert_eq!(
+            NonBlockingFdStream::baud_to_speed(115_200),
+            Ok(libc::B115200)
+        );
+        assert_eq!(
+            NonBlockingFdStream::baud_to_speed(921_600),
+            Ok(libc::B921600)
+        );
+        let reactor = Rc::new(RefCell::new(PollReactor::new()));
+        let err = NonBlockingFdStream::open_serial("/dev/null", 12_345, reactor)
+            .err()
+            .expect("unsupported baud rate must fail");
+        assert_eq!(
+            err,
+            LinuxIoError::InvalidInput("unsupported serial baud rate")
+        );
     }
 }

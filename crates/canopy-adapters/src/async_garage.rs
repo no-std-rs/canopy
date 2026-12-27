@@ -984,11 +984,13 @@ pub struct DecodedDtcEntry {
 }
 
 impl DecodedDtcEntry {
-    fn from_uds_dtc(dtc: UdsDtc) -> Self {
+    fn from_uds_dtc(dtc: UdsDtc, vehicle: Option<GarageVehicle>) -> Self {
         let ascii = dtc.base.to_ascii();
         let code = String::from(core::str::from_utf8(&ascii).unwrap_or("?????"));
-        let description = lookup_standard_dtc(dtc.base)
-            .or_else(|| lookup_leaf_ze1_dtc(dtc.base).map(|s| s.description));
+        let description = lookup_standard_dtc(dtc.base).or_else(|| match vehicle {
+            Some(GarageVehicle::LeafZe1) => lookup_leaf_ze1_dtc(dtc.base).map(|s| s.description),
+            _ => None,
+        });
         Self {
             dtc,
             code,
@@ -1071,8 +1073,29 @@ async fn exchange_dtc_pdu<B: AsyncDiagnosticBus>(
 ///
 /// Strictly enforces [`check_read_only_uds`] on every outgoing PDU, treats non-fatal
 /// no-response errors as offline ECUs (`online: false`), and propagates fatal transport errors.
+/// Uses generic SAE J2012 descriptions only; call [`scan_dtcs_for_vehicle_async`] to enable
+/// vehicle-specific OEM DTC description enrichment (e.g. Nissan Leaf ZE1 ADAS codes).
 pub async fn scan_dtcs_async<B: AsyncDiagnosticBus>(
     bus: &mut B,
+    targets: &[DtcScanTarget<'_>],
+) -> Result<DtcScanReport, AsyncDtcScanError<B::Error>> {
+    scan_dtcs_inner(bus, None, targets).await
+}
+
+/// Asynchronously scan multiple ECUs for DTCs with vehicle-scoped OEM DTC description
+/// enrichment (e.g. Nissan Leaf ZE1 ADAS/FEB/ABS/EV codes are applied only when
+/// `vehicle == GarageVehicle::LeafZe1`).
+pub async fn scan_dtcs_for_vehicle_async<B: AsyncDiagnosticBus>(
+    bus: &mut B,
+    vehicle: GarageVehicle,
+    targets: &[DtcScanTarget<'_>],
+) -> Result<DtcScanReport, AsyncDtcScanError<B::Error>> {
+    scan_dtcs_inner(bus, Some(vehicle), targets).await
+}
+
+async fn scan_dtcs_inner<B: AsyncDiagnosticBus>(
+    bus: &mut B,
+    vehicle: Option<GarageVehicle>,
     targets: &[DtcScanTarget<'_>],
 ) -> Result<DtcScanReport, AsyncDtcScanError<B::Error>> {
     const UDS_READ_DTC: &[u8] = &[0x19, 0x02, 0xFF];
@@ -1095,7 +1118,7 @@ pub async fn scan_dtcs_async<B: AsyncDiagnosticBus>(
                     online = true;
                     protocol = Some(DtcProtocolUsed::Uds19);
                     for u in classified.dtcs() {
-                        dtcs.push(DecodedDtcEntry::from_uds_dtc(u));
+                        dtcs.push(DecodedDtcEntry::from_uds_dtc(u, vehicle));
                     }
                 }
                 UdsDtcReply::NegativeResponse { sid, nrc } => {
@@ -1105,7 +1128,7 @@ pub async fn scan_dtcs_async<B: AsyncDiagnosticBus>(
                             Some(kresp) if kresp.len() >= 2 && kresp[0] == 0x58 => {
                                 protocol = Some(DtcProtocolUsed::Kwp18);
                                 for u in iter_kwp_18_dtcs(&kresp) {
-                                    dtcs.push(DecodedDtcEntry::from_uds_dtc(u));
+                                    dtcs.push(DecodedDtcEntry::from_uds_dtc(u, vehicle));
                                 }
                             }
                             Some(kresp) if kresp.len() >= 3 && kresp[0] == 0x7F => {
@@ -1329,13 +1352,31 @@ mod tests {
         assert!(report.ecus[1].read_succeeded());
         assert_eq!(report.ecus[1].dtcs.len(), 1);
         assert_eq!(report.ecus[1].dtcs[0].code, "C1A16");
+        // Generic scanner must NOT apply Leaf-specific OEM descriptions without vehicle context.
+        assert_eq!(report.ecus[1].dtcs[0].description, None);
+
+        assert!(!report.ecus[2].online);
+
+        // Vehicle-scoped scanner applies Leaf ZE1 descriptions ONLY for LeafZe1.
+        let leaf_report = block_on(scan_dtcs_for_vehicle_async(
+            &mut bus,
+            GarageVehicle::LeafZe1,
+            &targets,
+        ))
+        .unwrap();
         assert!(
-            report.ecus[1].dtcs[0]
+            leaf_report.ecus[1].dtcs[0]
                 .description
                 .unwrap_or("")
                 .contains("Radar")
         );
 
-        assert!(!report.ecus[2].online);
+        let lr4_report = block_on(scan_dtcs_for_vehicle_async(
+            &mut bus,
+            GarageVehicle::Lr4,
+            &targets,
+        ))
+        .unwrap();
+        assert_eq!(lr4_report.ecus[1].dtcs[0].description, None);
     }
 }

@@ -42,7 +42,7 @@ pub use async_garage::{
     DtcScanTarget, EcuDtcScanResult, GaragePollOptions, GaragePollReport, GarageReading,
     apply_comfort_setting, apply_comfort_setting_by_name, poll_garage_signals,
     poll_garage_signals_slice, poll_garage_signals_with_options, read_comfort_all, scan_dtcs_async,
-    verify_parked_safety_async,
+    scan_dtcs_for_vehicle_async, verify_parked_safety_async,
 };
 pub use discrepancy::{format_discrepancy_jsonl, format_elm_exchange_jsonl, format_trace_jsonl};
 pub use doip::{
