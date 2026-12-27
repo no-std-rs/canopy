@@ -13,6 +13,7 @@ pub mod binary;
 pub mod builtin;
 pub mod customize;
 pub mod garage;
+pub mod leaf_dtc;
 pub mod options;
 pub mod profiles;
 pub mod services;
@@ -36,6 +37,11 @@ pub use garage::{
     JlrCcfDecoded, JlrCcfEnumVal, JlrCcfFieldSpec, JlrCcfReassembler, L319_CCF_FIELDS,
     PassiveCanSignalSpec, SignalRequest, decode_l319_ccf_field, garage_passive_signals_for,
     garage_signals_for,
+};
+#[cfg(feature = "alloc")]
+pub use leaf_dtc::lookup_leaf_dtc_knowledge;
+pub use leaf_dtc::{
+    LEAF_ZE1_DIAG_ECUS, LeafDiagEcuTarget, LeafDtcKnowledgeSpec, lookup_leaf_ze1_dtc,
 };
 pub use options::{FEATURE_OPTIONS, FeatureOptionSpec, OptionStorage, options_for_brand};
 pub use profiles::{BrandProtocolProfile, brand_protocol_profile};

@@ -1034,3 +1034,197 @@ async fn att_write_request<T: AsyncDatagram + Unpin>(
     let _ = att_roundtrip(transport, &req, att::OP_WRITE_RSP, scratch).await?;
     Ok(())
 }
+
+// === Pure #![no_std] Bluetooth MAC & GATT declaration helpers ===
+
+/// Parsed BLE GATT Characteristic Declaration (`0x2803`) entry from an ATT
+/// `READ_BY_TYPE_RSP` (`0x09`) packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GattCharDecl {
+    pub decl_handle: u16,
+    pub props: u8,
+    pub val_handle: u16,
+    /// 16-bit UUID (either native 2-byte UUID or extracted from Bluetooth Base 128-bit UUID).
+    pub uuid16: Option<u16>,
+}
+
+/// Parse a Bluetooth MAC string (`"00:22:77:06:EE:3D"`, `"ble://00:22:77:06:EE:3D"`,
+/// or `"bt://00:22:77:06:EE:3D"`) into little-endian `bdaddr_t` wire order.
+pub fn parse_bt_mac(input: &str) -> Option<[u8; 6]> {
+    let trimmed = input.trim();
+    let mac = trimmed
+        .strip_prefix("ble://")
+        .or_else(|| trimmed.strip_prefix("bt://"))
+        .unwrap_or(trimmed);
+    let mut bytes = [0u8; 6];
+    let mut count = 0usize;
+    for part in mac.split(':') {
+        if count >= 6 || part.len() != 2 {
+            return None;
+        }
+        bytes[5 - count] = u8::from_str_radix(part, 16).ok()?;
+        count += 1;
+    }
+    if count == 6 { Some(bytes) } else { None }
+}
+
+/// Score a BlueZ `/var/lib/bluetooth/<adapter>/<peer>/info` snippet for likelihood of being
+/// a known BLE/BR-EDR OBD-II ELM327 adapter (`0` = unrelated device, higher = stronger match).
+pub fn score_obd_bt_info(info_text: &str) -> u8 {
+    let lower = info_text.to_ascii_lowercase();
+    let mut score = 0u8;
+    if lower.contains("carista") {
+        score = score.saturating_add(40);
+    }
+    if lower.contains("obd")
+        || lower.contains("veepeak")
+        || lower.contains("vlink")
+        || lower.contains("icar")
+        || lower.contains("elm327")
+        || lower.contains("konnwei")
+        || lower.contains("viecar")
+    {
+        score = score.saturating_add(20);
+    }
+    if lower.contains("0000fff0-0000-1000-8000-00805f9b34fb")
+        || lower.contains("000018f0-0000-1000-8000-00805f9b34fb")
+        || lower.contains("0000ffe0-0000-1000-8000-00805f9b34fb")
+    {
+        score = score.saturating_add(30);
+    }
+    score
+}
+
+/// Parse an ATT `READ_BY_TYPE_RSP` (`0x09`) payload for GATT Characteristic Declarations (`0x2803`),
+/// supporting both 16-bit UUID entries (7 bytes) and 128-bit Bluetooth Base UUID entries (21 bytes).
+pub fn parse_att_char_declarations(pkt: &[u8]) -> Vec<GattCharDecl> {
+    let mut out = Vec::new();
+    if pkt.len() < 2 || pkt[0] != att::OP_READ_BY_TYPE_RSP {
+        return out;
+    }
+    let item_len = pkt[1] as usize;
+    if item_len < 7 {
+        return out;
+    }
+    let mut pos = 2usize;
+    while pos + item_len <= pkt.len() {
+        let item = &pkt[pos..pos + item_len];
+        let decl_handle = u16::from_le_bytes([item[0], item[1]]);
+        let props = item[2];
+        let val_handle = u16::from_le_bytes([item[3], item[4]]);
+        let uuid16 = if item_len == 7 {
+            Some(u16::from_le_bytes([item[5], item[6]]))
+        } else if item_len == 21 {
+            const BASE_PREFIX: [u8; 12] = [
+                0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00,
+            ];
+            if item[5..17] == BASE_PREFIX && item[19] == 0x00 && item[20] == 0x00 {
+                Some(u16::from_le_bytes([item[17], item[18]]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        out.push(GattCharDecl {
+            decl_handle,
+            props,
+            val_handle,
+            uuid16,
+        });
+        pos += item_len;
+    }
+    out
+}
+
+/// Select `(profile, notify_handle, notify_props, write_handle, write_props)` from discovered
+/// GATT characteristics for Carista (`FFF1`/`FFF2`), OBDLink (`2AF0`/`2AF1`), or HM-10 (`FFE1`).
+pub fn select_elm_ble_handles(
+    chars: &[GattCharDecl],
+) -> Option<(BleElm327Profile, u16, u8, u16, u8)> {
+    let fff1 = chars.iter().find(|c| c.uuid16 == Some(0xFFF1));
+    let fff2 = chars.iter().find(|c| c.uuid16 == Some(0xFFF2));
+    if let (Some(n), Some(w)) = (fff1, fff2) {
+        return Some((
+            BleElm327Profile::CaristaFff0,
+            n.val_handle,
+            n.props,
+            w.val_handle,
+            w.props,
+        ));
+    }
+    let n2af0 = chars.iter().find(|c| c.uuid16 == Some(0x2AF0));
+    let w2af1 = chars.iter().find(|c| c.uuid16 == Some(0x2AF1));
+    if let (Some(n), Some(w)) = (n2af0, w2af1) {
+        return Some((
+            BleElm327Profile::ObdLink18f0,
+            n.val_handle,
+            n.props,
+            w.val_handle,
+            w.props,
+        ));
+    }
+    if let Some(c) = chars.iter().find(|c| c.uuid16 == Some(0xFFE1)) {
+        return Some((
+            BleElm327Profile::Hm10Ffe0,
+            c.val_handle,
+            c.props,
+            c.val_handle,
+            c.props,
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ble_mac_parser_gatt_char_scan_and_info_scoring_work() {
+        assert_eq!(
+            parse_bt_mac("00:22:77:06:EE:3D"),
+            Some([0x3D, 0xEE, 0x06, 0x77, 0x22, 0x00])
+        );
+        assert_eq!(
+            parse_bt_mac("ble://00:22:77:06:EE:3D"),
+            Some([0x3D, 0xEE, 0x06, 0x77, 0x22, 0x00])
+        );
+        assert_eq!(
+            parse_bt_mac("bt://00:22:77:06:EE:3D"),
+            Some([0x3D, 0xEE, 0x06, 0x77, 0x22, 0x00])
+        );
+        assert_eq!(parse_bt_mac("192.168.0.10:35000"), None);
+        assert_eq!(parse_bt_mac("/dev/rfcomm0"), None);
+
+        // 16-bit Carista FFF1/FFF2 characteristic declaration response
+        let pkt16 = [
+            0x09u8, 7, 0x51, 0x00, 0x30, 0x52, 0x00, 0xF1, 0xFF, 0x54, 0x00, 0x0C, 0x55, 0x00,
+            0xF2, 0xFF,
+        ];
+        let chars16 = parse_att_char_declarations(&pkt16);
+        assert_eq!(chars16.len(), 2);
+        assert_eq!(
+            select_elm_ble_handles(&chars16),
+            Some((BleElm327Profile::CaristaFff0, 0x0052, 0x30, 0x0055, 0x0C))
+        );
+
+        // 128-bit Base UUID HM-10 FFE1 characteristic declaration response
+        let pkt128 = [
+            0x09u8, 21, 0x10, 0x00, 0x1C, 0x11, 0x00, 0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00,
+            0x80, 0x00, 0x10, 0x00, 0x00, 0xE1, 0xFF, 0x00, 0x00,
+        ];
+        let chars128 = parse_att_char_declarations(&pkt128);
+        assert_eq!(chars128.len(), 1);
+        assert_eq!(
+            select_elm_ble_handles(&chars128),
+            Some((BleElm327Profile::Hm10Ffe0, 0x0011, 0x1C, 0x0011, 0x1C))
+        );
+
+        let carista_info =
+            "[General]\nName=Carista\nServices=0000fff0-0000-1000-8000-00805f9b34fb;\n";
+        let earbuds_info = "[General]\nName=Headset\n";
+        assert!(score_obd_bt_info(carista_info) >= 70);
+        assert_eq!(score_obd_bt_info(earbuds_info), 0);
+    }
+}
