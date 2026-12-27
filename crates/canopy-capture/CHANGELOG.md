@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/no-std-rs/canopy/compare/canopy-capture-v0.2.0...canopy-capture-v0.3.0) (2026-12-27)
+
+
+### Added
+
+* complete zero-runtime no_std async scanner, DoIP client, ELM327 echo resilience, and multi-ECU DTC scan ([#4](https://github.com/no-std-rs/canopy/issues/4)) ([d4046c6](https://github.com/no-std-rs/canopy/commit/d4046c6d3d1b51e3dbda8b1e9a100e4cd5810a32))
+
 ## [0.2.0](https://github.com/no-std-rs/canopy/compare/canopy-capture-v0.1.0...canopy-capture-v0.2.0) (2026-12-26)
 
 

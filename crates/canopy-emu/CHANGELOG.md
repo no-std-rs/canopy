@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/no-std-rs/canopy/compare/canopy-emu-v0.2.0...canopy-emu-v0.2.1) (2026-12-27)
+
+
+### Dependencies
+
+* Update workspace dependencies.
+
 ## [0.2.0](https://github.com/no-std-rs/canopy/compare/canopy-emu-v0.1.0...canopy-emu-v0.2.0) (2026-12-26)
 
 

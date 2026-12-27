@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/no-std-rs/canopy/compare/canopy-db-v0.2.0...canopy-db-v0.3.0) (2026-12-27)
+
+
+### Added
+
+* add #![no_std] Linux non-blocking OBD transports and Leaf ZE1 DTC DB ([#6](https://github.com/no-std-rs/canopy/issues/6)) ([2dea876](https://github.com/no-std-rs/canopy/commit/2dea876d8a7f5167ced1e9d355346b9825de4152))
+
 ## [0.2.0](https://github.com/no-std-rs/canopy/compare/canopy-db-v0.1.0...canopy-db-v0.2.0) (2026-12-26)
 
 

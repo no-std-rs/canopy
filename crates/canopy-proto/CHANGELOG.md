@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/no-std-rs/canopy/compare/canopy-proto-v0.2.0...canopy-proto-v0.3.0) (2026-12-27)
+
+
+### Added
+
+* add #![no_std] Linux non-blocking OBD transports and Leaf ZE1 DTC DB ([#6](https://github.com/no-std-rs/canopy/issues/6)) ([2dea876](https://github.com/no-std-rs/canopy/commit/2dea876d8a7f5167ced1e9d355346b9825de4152))
+* complete zero-runtime no_std async scanner, DoIP client, ELM327 echo resilience, and multi-ECU DTC scan ([#4](https://github.com/no-std-rs/canopy/issues/4)) ([d4046c6](https://github.com/no-std-rs/canopy/commit/d4046c6d3d1b51e3dbda8b1e9a100e4cd5810a32))
+
 ## [0.2.0](https://github.com/no-std-rs/canopy/compare/canopy-proto-v0.1.0...canopy-proto-v0.2.0) (2026-12-26)
 
 
