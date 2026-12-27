@@ -1,5 +1,8 @@
-//! SAE J2012 (2-byte OBD-II) and ISO 14229 UDS (3-byte + status mask) DTCs.
+//! SAE J2012 (2-byte OBD-II) and ISO 14229 UDS (3-byte + status mask) DTCs,
+//! plus zero-allocation UDS `0x19 0x02` and KWP2000 `0x18` DTC reply decoders.
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use core::fmt;
 
 /// SAE J2012 DTC system category (top 2 bits of high byte).
@@ -190,6 +193,124 @@ impl fmt::Display for UdsDtc {
     }
 }
 
+/// Classification of a raw UDS `0x19 0x02` (`reportDTCByStatusMask`) reply PDU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdsDtcReply<'a> {
+    /// Positive `0x59 0x02 <status_availability_mask> [4-byte UdsDtc...]` response.
+    Positive {
+        status_availability_mask: u8,
+        /// Raw 4-byte-aligned DTC record bytes following the 3-byte positive header.
+        dtc_bytes: &'a [u8],
+    },
+    /// Genuine negative response `0x7F <sid> <nrc>` confirming ECU presence on CAN
+    /// while rejecting the DTC read (must NOT be misreported as "0 DTCs clear").
+    NegativeResponse { sid: u8, nrc: u8 },
+    /// Malformed, truncated, echoed, or unrecognized bytes.
+    Unrecognized,
+}
+
+impl<'a> UdsDtcReply<'a> {
+    /// Returns `true` when the ECU returned a verified positive `0x59 0x02` reply.
+    pub const fn is_positive(self) -> bool {
+        matches!(self, Self::Positive { .. })
+    }
+
+    /// Returns `true` when the ECU returned a `0x7F` negative response.
+    pub const fn is_negative(self) -> bool {
+        matches!(self, Self::NegativeResponse { .. })
+    }
+
+    /// Returns `true` when the ECU rejected UDS `0x19` with `NRC 0x11` (ServiceNotSupported)
+    /// or `NRC 0x12` (SubFunctionNotSupported), indicating KWP2000 `0x18` fallback should be tried.
+    pub const fn should_fallback_to_kwp(self) -> bool {
+        matches!(
+            self,
+            Self::NegativeResponse {
+                sid: 0x19,
+                nrc: 0x11 | 0x12
+            }
+        )
+    }
+
+    /// Iterate over all non-empty [`UdsDtc`] entries in a positive reply (empty for non-positive).
+    pub fn dtcs(self) -> impl Iterator<Item = UdsDtc> + 'a {
+        let bytes = match self {
+            Self::Positive { dtc_bytes, .. } => dtc_bytes,
+            Self::NegativeResponse { .. } | Self::Unrecognized => &[],
+        };
+        bytes.as_chunks::<4>().0.iter().filter_map(|chunk| {
+            let dtc = UdsDtc::from_bytes(*chunk);
+            if dtc.base.is_empty() { None } else { Some(dtc) }
+        })
+    }
+}
+
+/// Classify a raw UDS `0x19 0x02` reply PDU without heap allocation.
+///
+/// Distinguishes:
+/// - Positive `0x59 0x02 <avail_mask> ...` responses ([`UdsDtcReply::Positive`])
+/// - Genuine negative responses `0x7F <sid> <nrc>` ([`UdsDtcReply::NegativeResponse`])
+/// - Echoed request bytes, truncated frames, or bus noise ([`UdsDtcReply::Unrecognized`])
+pub const fn classify_uds_dtc_reply(reply: &[u8]) -> UdsDtcReply<'_> {
+    if reply.len() >= 3 && reply[0] == 0x59 && reply[1] == 0x02 {
+        let (_, dtc_bytes) = reply.split_at(3);
+        return UdsDtcReply::Positive {
+            status_availability_mask: reply[2],
+            dtc_bytes,
+        };
+    }
+    if reply.len() >= 3 && reply[0] == 0x7F {
+        return UdsDtcReply::NegativeResponse {
+            sid: reply[1],
+            nrc: reply[2],
+        };
+    }
+    UdsDtcReply::Unrecognized
+}
+
+/// Zero-allocation iterator over non-empty [`UdsDtc`] entries in a UDS
+/// `0x59 0x02 <avail_mask> [4-byte UdsDtc...]` reply.
+pub fn iter_uds_19_02_dtcs(reply: &[u8]) -> impl Iterator<Item = UdsDtc> + '_ {
+    classify_uds_dtc_reply(reply).dtcs()
+}
+
+/// Zero-allocation iterator over non-empty KWP2000 DTC entries in a `0x58 <count> [3-byte DTC...]`
+/// reply (respecting the `count` header byte and skipping `0x0000` padding records).
+///
+/// Each 3-byte KWP2000 entry `[hi, lo, status]` is represented as a [`UdsDtc`] with
+/// `failure_type = 0x00`.
+pub fn iter_kwp_18_dtcs(reply: &[u8]) -> impl Iterator<Item = UdsDtc> + '_ {
+    let (count, body) = if reply.len() >= 2 && reply[0] == 0x58 {
+        (reply[1] as usize, &reply[2..])
+    } else {
+        (0, &reply[..0])
+    };
+    body.as_chunks::<3>()
+        .0
+        .iter()
+        .take(count)
+        .filter_map(|chunk| {
+            let base = Dtc::from_be_bytes(chunk[0], chunk[1]);
+            if base.is_empty() {
+                None
+            } else {
+                Some(UdsDtc::new(base, 0x00, DtcStatusMask(chunk[2])))
+            }
+        })
+}
+
+/// Decode all non-empty [`UdsDtc`] records from a UDS `0x59 0x02 <avail_mask> [...]` reply.
+#[cfg(feature = "alloc")]
+pub fn decode_uds_19_02_dtcs(reply: &[u8]) -> Vec<UdsDtc> {
+    iter_uds_19_02_dtcs(reply).collect()
+}
+
+/// Decode all non-empty KWP2000 DTC records from a `0x58 <count> [3-byte DTC...]` reply.
+#[cfg(feature = "alloc")]
+pub fn decode_kwp_18_dtcs(reply: &[u8]) -> Vec<UdsDtc> {
+    iter_kwp_18_dtcs(reply).collect()
+}
+
 const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -221,5 +342,107 @@ mod tests {
             let raw = uds.to_bytes();
             assert_eq!(UdsDtc::from_bytes(raw), uds);
         }
+    }
+
+    #[test]
+    fn classify_uds_dtc_reply_distinguishes_positive_nrc_and_noise() {
+        // Positive with 0 DTCs -> verified clear
+        let clear = classify_uds_dtc_reply(&[0x59, 0x02, 0xFF]);
+        assert!(clear.is_positive());
+        assert!(!clear.is_negative());
+        assert_eq!(clear.dtcs().count(), 0);
+
+        // SecurityAccessDenied (`7F 19 33`) -> negative, NOT clear, NOT KWP fallback
+        let sec_denied = classify_uds_dtc_reply(&[0x7F, 0x19, 0x33]);
+        assert!(sec_denied.is_negative());
+        assert!(!sec_denied.should_fallback_to_kwp());
+        assert_eq!(
+            sec_denied,
+            UdsDtcReply::NegativeResponse {
+                sid: 0x19,
+                nrc: 0x33
+            }
+        );
+
+        // ServiceNotSupported / SubFunctionNotSupported -> KWP fallback trigger
+        assert!(classify_uds_dtc_reply(&[0x7F, 0x19, 0x11]).should_fallback_to_kwp());
+        assert!(classify_uds_dtc_reply(&[0x7F, 0x19, 0x12]).should_fallback_to_kwp());
+
+        // Echoed request (`19 02 FF`) or truncated frames -> Unrecognized
+        assert_eq!(
+            classify_uds_dtc_reply(&[0x19, 0x02, 0xFF]),
+            UdsDtcReply::Unrecognized
+        );
+        assert_eq!(
+            classify_uds_dtc_reply(&[0x59, 0x02]),
+            UdsDtcReply::Unrecognized
+        );
+        assert_eq!(classify_uds_dtc_reply(&[]), UdsDtcReply::Unrecognized);
+    }
+
+    #[test]
+    fn uds_19_02_and_kwp_18_decoders_skip_empty_and_respect_kwp_count() {
+        let c1a16 = Dtc::parse("C1A16").unwrap().to_be_bytes();
+        let u1000 = Dtc::parse("U1000").unwrap().to_be_bytes();
+
+        // UDS 0x59 0x02 with C1A16-00, an empty 0x0000 padding entry, U1000-01, and 2 trailing bytes
+        let uds_reply = [
+            0x59,
+            0x02,
+            0xFF,
+            c1a16[0],
+            c1a16[1],
+            0x00,
+            DtcStatusMask::TEST_FAILED | DtcStatusMask::CONFIRMED_DTC,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            u1000[0],
+            u1000[1],
+            0x01,
+            DtcStatusMask::CONFIRMED_DTC,
+            0xAA,
+            0xBB,
+        ];
+        let mut uds_iter = iter_uds_19_02_dtcs(&uds_reply);
+        let first = uds_iter.next().unwrap();
+        assert_eq!(&first.to_ascii(), b"C1A16-00");
+        assert!(first.status.is_active());
+        assert!(first.status.is_confirmed());
+        let second = uds_iter.next().unwrap();
+        assert_eq!(&second.to_ascii(), b"U1000-01");
+        assert!(!second.status.is_active());
+        assert!(second.status.is_confirmed());
+        assert!(uds_iter.next().is_none());
+
+        // KWP 0x58 with count=2 followed by 3 chunks (3rd chunk is trailing ISO-TP padding)
+        let c1a26 = Dtc::parse("C1A26").unwrap().to_be_bytes();
+        let kwp_reply = [
+            0x58,
+            2,
+            c1a26[0],
+            c1a26[1],
+            DtcStatusMask::TEST_FAILED | DtcStatusMask::CONFIRMED_DTC,
+            u1000[0],
+            u1000[1],
+            DtcStatusMask::CONFIRMED_DTC,
+            0x55,
+            0x55,
+            0x55,
+        ];
+        let mut kwp_iter = iter_kwp_18_dtcs(&kwp_reply);
+        let k0 = kwp_iter.next().unwrap();
+        assert_eq!(&k0.base.to_ascii(), b"C1A26");
+        assert_eq!(k0.failure_type, 0x00);
+        assert!(k0.status.is_active());
+        let k1 = kwp_iter.next().unwrap();
+        assert_eq!(&k1.base.to_ascii(), b"U1000");
+        assert!(!k1.status.is_active());
+        assert!(k1.status.is_confirmed());
+        assert!(kwp_iter.next().is_none());
+
+        // Non-0x58 reply yields nothing
+        assert_eq!(iter_kwp_18_dtcs(&[0x7F, 0x18, 0x11]).count(), 0);
     }
 }

@@ -29,9 +29,15 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Verify #![no_std] Linux transports (no std)
+        run: cargo check --locked -p canopy-adapters --no-default-features --features linux
       - name: Unit tests
-        run: cargo test --locked --workspace
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --workspace --all-features
       - name: Validate all 28 emulated brands & read-only guardrails
         run: cargo run --locked -p canopy-cli -- validate-all
       - name: Package workspace crates

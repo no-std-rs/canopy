@@ -11,8 +11,8 @@ use alloc::{format, string::String, vec::Vec};
 use core::future::Future;
 
 use canopy_proto::{
-    AsyncByteStream, AsyncDiagnosticBus, AsyncIoError, CanBitrate, CanId, FlowStatus, LinkConfig,
-    LinkProtocol,
+    AsyncByteStream, AsyncDelay, AsyncDiagnosticBus, AsyncIoError, CanBitrate, CanId, FlowStatus,
+    LinkConfig, LinkProtocol, with_timeout,
 };
 
 use crate::elm327_client::{
@@ -569,6 +569,308 @@ impl<S: AsyncByteStream + Unpin> AsyncDiagnosticBus for AsyncElm327Client<S> {
     }
 }
 
+/// Configuration for [`TimedElmBus::init`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedElmConfig {
+    /// ISO-TP Flow Control `STmin` separation time in milliseconds (`0..=127`).
+    pub stmin_ms: u8,
+    /// Per-PDU diagnostic exchange timeout in milliseconds.
+    pub cmd_timeout_ms: u64,
+    /// Optional delay in milliseconds after `ATZ` before sending `ATE0` (for slow adapters).
+    pub atz_delay_ms: u64,
+    /// Per-AT-command timeout in milliseconds during initialization.
+    pub init_cmd_timeout_ms: u64,
+}
+
+impl Default for TimedElmConfig {
+    fn default() -> Self {
+        Self {
+            stmin_ms: 0x14,
+            cmd_timeout_ms: 1_500,
+            atz_delay_ms: 0,
+            init_cmd_timeout_ms: 350,
+        }
+    }
+}
+
+/// Errors returned by [`TimedElmBus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimedElmError<E> {
+    /// Underlying ELM327 or stream error.
+    Elm(AsyncElm327Error<E>),
+    /// Command or PDU exchange exceeded its configured deadline.
+    Timeout,
+    /// None of the initialization AT commands received a valid ELM327 reply.
+    InitNoResponse,
+}
+
+impl<E> From<AsyncElm327Error<E>> for TimedElmError<E> {
+    fn from(err: AsyncElm327Error<E>) -> Self {
+        Self::Elm(err)
+    }
+}
+
+async fn delay_ms_chunks<D: AsyncDelay>(delay: &mut D, mut ms: u64) {
+    const MAX_CHUNK_MS: u64 = 4_000_000;
+    while ms > 0 {
+        let step_ms = ms.min(MAX_CHUNK_MS);
+        delay.delay_us((step_ms * 1_000) as u32).await;
+        ms -= step_ms;
+    }
+}
+
+/// Bounded-timeout `#![no_std]` wrapper around [`AsyncElm327Client`] backed by any [`AsyncDelay`].
+///
+/// Races every `exchange_pdu`, `exchange_extended_pdu`, `exchange_extended_pdu_asym`, and
+/// `set_link_config` call against `cmd_timeout_ms` via [`canopy_proto::with_timeout`] while
+/// preserving Carista/clone echo resilience and reporting both timeouts and `NO DATA` as
+/// non-fatal no-response errors for multi-ECU scans.
+pub struct TimedElmBus<S, D> {
+    client: AsyncElm327Client<S>,
+    delay: D,
+    cmd_timeout_ms: u64,
+    last_diag: Option<String>,
+}
+
+impl<S, D> TimedElmBus<S, D> {
+    /// Wrap an already-initialized [`AsyncElm327Client`] with `delay` and `cmd_timeout_ms`.
+    pub fn new(client: AsyncElm327Client<S>, delay: D, cmd_timeout_ms: u64) -> Self {
+        Self {
+            client,
+            delay,
+            cmd_timeout_ms,
+            last_diag: None,
+        }
+    }
+
+    pub fn client(&self) -> &AsyncElm327Client<S> {
+        &self.client
+    }
+
+    pub fn client_mut(&mut self) -> &mut AsyncElm327Client<S> {
+        &mut self.client
+    }
+
+    pub fn stream(&self) -> &S {
+        self.client.stream()
+    }
+
+    pub fn stream_mut(&mut self) -> &mut S {
+        self.client.stream_mut()
+    }
+
+    pub fn delay(&self) -> &D {
+        &self.delay
+    }
+
+    pub fn delay_mut(&mut self) -> &mut D {
+        &mut self.delay
+    }
+
+    pub fn cmd_timeout_ms(&self) -> u64 {
+        self.cmd_timeout_ms
+    }
+
+    pub fn set_cmd_timeout_ms(&mut self, timeout_ms: u64) {
+        self.cmd_timeout_ms = timeout_ms;
+    }
+
+    /// Diagnostic summary of the most recent failed/timed-out exchange, if any.
+    pub fn last_diag(&self) -> Option<&str> {
+        self.last_diag.as_deref()
+    }
+
+    pub fn into_inner(self) -> (AsyncElm327Client<S>, D) {
+        (self.client, self.delay)
+    }
+}
+
+impl<S: AsyncByteStream + Unpin, D: AsyncDelay> TimedElmBus<S, D> {
+    /// Initialize an ELM327/STN adapter over `stream` with bounded per-command deadlines.
+    ///
+    /// Tolerates silent `ATZ` resets, optionally waits `atz_delay_ms`, sends `ATE0` twice so
+    /// Carista/clone adapters settle echo suppression, and configures clean ISO 15765-4 CAN mode.
+    pub async fn init(
+        stream: S,
+        mut delay: D,
+        config: TimedElmConfig,
+    ) -> Result<Self, TimedElmError<S::Error>> {
+        let mut client = AsyncElm327Client::new_uninitialized(stream);
+        client.set_isotp_stmin_ms(config.stmin_ms);
+
+        let atz_timeout = config.cmd_timeout_ms.max(400);
+        let _ = with_timeout(
+            client.send_raw("ATZ"),
+            delay_ms_chunks(&mut delay, atz_timeout),
+        )
+        .await;
+        if config.atz_delay_ms > 0 {
+            delay_ms_chunks(&mut delay, config.atz_delay_ms).await;
+        }
+
+        let mut ok_any = false;
+        for cmd in [
+            "ATE0", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATAL", "ATCAF1", "ATCFC1", "ATST96",
+        ] {
+            if let Ok(Ok(reply)) = with_timeout(
+                client.send_raw(cmd),
+                delay_ms_chunks(&mut delay, config.init_cmd_timeout_ms),
+            )
+            .await
+                && (reply.contains("OK") || reply.contains('>') || reply.contains("ELM"))
+            {
+                ok_any = true;
+            }
+        }
+        if !ok_any {
+            return Err(TimedElmError::InitNoResponse);
+        }
+
+        Ok(Self {
+            client,
+            delay,
+            cmd_timeout_ms: config.cmd_timeout_ms,
+            last_diag: None,
+        })
+    }
+
+    /// Send one raw AT or hex command bounded by `timeout_ms`.
+    pub async fn send_raw_timed(
+        &mut self,
+        cmd: &str,
+        timeout_ms: u64,
+    ) -> Result<String, TimedElmError<S::Error>> {
+        match with_timeout(
+            self.client.send_raw(cmd),
+            delay_ms_chunks(&mut self.delay, timeout_ms),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(err)) => Err(TimedElmError::Elm(err)),
+            Err(_) => Err(TimedElmError::Timeout),
+        }
+    }
+}
+
+impl<S: AsyncByteStream + Unpin, D: AsyncDelay> AsyncDiagnosticBus for TimedElmBus<S, D> {
+    type Error = TimedElmError<S::Error>;
+
+    async fn exchange_pdu(
+        &mut self,
+        tx: CanId,
+        rx: Option<CanId>,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, Self::Error> {
+        let timeout_ms = self.cmd_timeout_ms;
+        match with_timeout(
+            self.client.exchange_ath0(tx, rx, payload),
+            delay_ms_chunks(&mut self.delay, timeout_ms),
+        )
+        .await
+        {
+            Ok(Ok(pdu)) => {
+                self.last_diag = None;
+                Ok(pdu)
+            }
+            Ok(Err(AsyncElm327Error::NoData)) => {
+                self.last_diag = Some(format!("{:03X}: no-data", tx.raw()));
+                Err(TimedElmError::Elm(AsyncElm327Error::NoData))
+            }
+            Ok(Err(err)) => {
+                self.last_diag = Some(format!("{:03X}: elm-err", tx.raw()));
+                Err(TimedElmError::Elm(err))
+            }
+            Err(_) => {
+                self.last_diag = Some(format!("{:03X}: timeout", tx.raw()));
+                Err(TimedElmError::Timeout)
+            }
+        }
+    }
+
+    async fn exchange_extended_pdu(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        ext_addr: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, Self::Error> {
+        let timeout_ms = self.cmd_timeout_ms;
+        match with_timeout(
+            self.client
+                .exchange_extended_isotp(tx, rx, ext_addr, payload),
+            delay_ms_chunks(&mut self.delay, timeout_ms),
+        )
+        .await
+        {
+            Ok(Ok(v)) => {
+                self.last_diag = None;
+                Ok(v)
+            }
+            Ok(Err(err)) => {
+                self.last_diag = Some(format!("{tx:03X}:{ext_addr:02X}: elm-ext-err"));
+                Err(TimedElmError::Elm(err))
+            }
+            Err(_) => {
+                self.last_diag = Some(format!("{tx:03X}:{ext_addr:02X}: timeout"));
+                Err(TimedElmError::Timeout)
+            }
+        }
+    }
+
+    async fn exchange_extended_pdu_asym(
+        &mut self,
+        tx: u16,
+        rx: u16,
+        tx_ext: u8,
+        rx_ext: u8,
+        payload: &[u8],
+    ) -> Result<Option<Vec<u8>>, Self::Error> {
+        let timeout_ms = self.cmd_timeout_ms;
+        match with_timeout(
+            self.client
+                .exchange_extended_isotp_asym(tx, rx, tx_ext, rx_ext, payload),
+            delay_ms_chunks(&mut self.delay, timeout_ms),
+        )
+        .await
+        {
+            Ok(Ok(v)) => {
+                self.last_diag = None;
+                Ok(v)
+            }
+            Ok(Err(err)) => {
+                self.last_diag = Some(format!("{tx:03X}:{tx_ext:02X}: elm-ext-err"));
+                Err(TimedElmError::Elm(err))
+            }
+            Err(_) => {
+                self.last_diag = Some(format!("{tx:03X}:{tx_ext:02X}: timeout"));
+                Err(TimedElmError::Timeout)
+            }
+        }
+    }
+
+    async fn set_link_config(&mut self, link: LinkConfig) -> Result<(), Self::Error> {
+        let timeout_ms = self.cmd_timeout_ms;
+        match with_timeout(
+            self.client.set_link_config(link),
+            delay_ms_chunks(&mut self.delay, timeout_ms),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(TimedElmError::Elm(err)),
+            Err(_) => Err(TimedElmError::Timeout),
+        }
+    }
+
+    fn is_no_response_error(&self, err: &Self::Error) -> bool {
+        matches!(
+            err,
+            TimedElmError::Timeout | TimedElmError::Elm(AsyncElm327Error::NoData)
+        )
+    }
+}
+
 /// Parse an `ATH0` ELM327 response and strip any echoed PDU equal to `request`.
 pub fn parse_elm327_ath0_without_echo(raw: &str, request: &[u8]) -> Vec<Vec<u8>> {
     parse_elm327_ath0_response(raw)
@@ -797,5 +1099,117 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(nrc, alloc::vec![0x7F, 0x19, 0x11]);
+    }
+
+    #[test]
+    fn timed_elm_bus_handles_init_echo_resilience_and_command_timeouts() {
+        /// Deterministic countdown delay that stays `Poll::Pending` for `pending_polls` polls
+        /// before completing, enabling zero-sleep timeout tests in `#![no_std]`.
+        struct CountdownDelay {
+            pending_polls: usize,
+        }
+
+        impl AsyncDelay for CountdownDelay {
+            fn delay_us(&mut self, _us: u32) -> impl Future<Output = ()> + '_ {
+                let mut rem = self.pending_polls;
+                core::future::poll_fn(move |_cx| {
+                    if rem == 0 {
+                        Poll::Ready(())
+                    } else {
+                        rem -= 1;
+                        Poll::Pending
+                    }
+                })
+            }
+        }
+
+        /// Stream that stalls (`Poll::Pending`) on reads when a command is silent,
+        /// simulating a hung ELM327 adapter or silent CAN ECU.
+        struct StallingElmStream {
+            rx_buf: VecDeque<u8>,
+            cmd_acc: Vec<u8>,
+        }
+
+        impl AsyncByteStream for StallingElmStream {
+            type Error = core::convert::Infallible;
+
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                if self.rx_buf.is_empty() {
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(self.rx_buf.len());
+                for slot in &mut buf[..take] {
+                    *slot = self.rx_buf.pop_front().unwrap();
+                }
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                for &b in buf {
+                    if b == b'\r' {
+                        let cmd = String::from_utf8_lossy(&self.cmd_acc).into_owned();
+                        self.cmd_acc.clear();
+                        let reply = match cmd.as_str() {
+                            "ATZ" => "", // Silent ATZ -> tolerated by TimedElmBus::init!
+                            "22121A" => "22121A\r62121A0000\r\r>",
+                            "229999" => "", // Silent -> must time out!
+                            _ => "OK\r\r>",
+                        };
+                        self.rx_buf.extend(reply.as_bytes());
+                    } else {
+                        self.cmd_acc.push(b);
+                    }
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let stream = StallingElmStream {
+            rx_buf: VecDeque::new(),
+            cmd_acc: Vec::new(),
+        };
+        let delay = CountdownDelay { pending_polls: 4 };
+        let cfg = TimedElmConfig {
+            stmin_ms: 0x14,
+            cmd_timeout_ms: 500,
+            atz_delay_ms: 50,
+            init_cmd_timeout_ms: 200,
+        };
+        let mut bus = block_on(TimedElmBus::init(stream, delay, cfg)).unwrap();
+
+        // Successful echoed reply -> strips echo and clears last_diag
+        let ok = block_on(bus.exchange_pdu(
+            CanId::Standard(0x797),
+            Some(CanId::Standard(0x79A)),
+            &[0x22, 0x12, 0x1A],
+        ))
+        .unwrap();
+        assert_eq!(ok, alloc::vec![0x62, 0x12, 0x1A, 0x00, 0x00]);
+        assert!(bus.last_diag().is_none());
+
+        // Hung command -> returns Timeout, records last_diag, and classifies as no-response
+        let timed_out = block_on(bus.exchange_pdu(
+            CanId::Standard(0x797),
+            Some(CanId::Standard(0x79A)),
+            &[0x22, 0x99, 0x99],
+        ));
+        assert_eq!(timed_out, Err(TimedElmError::Timeout));
+        assert!(bus.is_no_response_error(&TimedElmError::Timeout));
+        assert!(bus.last_diag().unwrap_or("").contains("timeout"));
     }
 }
