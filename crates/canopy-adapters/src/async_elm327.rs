@@ -709,8 +709,10 @@ impl<S, D> TimedElmBus<S, D> {
 impl<S: AsyncByteStream + Unpin, D: AsyncDelay> TimedElmBus<S, D> {
     /// Initialize an ELM327/STN adapter over `stream` with bounded per-command deadlines.
     ///
-    /// Tolerates silent `ATZ` resets, optionally waits `atz_delay_ms`, sends `ATE0` twice so
-    /// Carista/clone adapters settle echo suppression, and configures clean ISO 15765-4 CAN mode.
+    /// Tolerates silent `ATZ` resets, optionally waits `atz_delay_ms`, settles `ATE0` echo
+    /// suppression (retrying once if the first reply echoed `ATE0` or omitted `OK`), and
+    /// requires explicit `OK` acknowledgements for the mandatory framing & protocol commands
+    /// (`ATH0`, `ATCAF1`, `ATCFC1`, `ATSP6`) that establish the client's cached state.
     pub async fn init(
         stream: S,
         mut delay: D,
@@ -729,22 +731,68 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> TimedElmBus<S, D> {
             delay_ms_chunks(&mut delay, config.atz_delay_ms).await;
         }
 
-        let mut ok_any = false;
-        for cmd in [
-            "ATE0", "ATE0", "ATL0", "ATS0", "ATH0", "ATSP6", "ATAL", "ATCAF1", "ATCFC1", "ATST96",
-        ] {
-            if let Ok(Ok(reply)) = with_timeout(
+        // 1. Settle echo suppression (`ATE0`), allowing a second attempt if the first echoed
+        //    itself right after `ATZ` or aborted a delayed `ATZ` banner.
+        let mut ate0_ok = false;
+        for attempt in 0..2 {
+            match with_timeout(
+                client.send_raw("ATE0"),
+                delay_ms_chunks(&mut delay, config.init_cmd_timeout_ms),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => {
+                    let upper = reply.to_ascii_uppercase();
+                    if upper.contains("OK") {
+                        ate0_ok = true;
+                        if !upper.contains("ATE0") || attempt == 1 {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(err)) => return Err(TimedElmError::Elm(err)),
+                Err(_) if attempt == 0 => {}
+                Err(_) => return Err(TimedElmError::InitNoResponse),
+            }
+        }
+        if !ate0_ok {
+            return Err(TimedElmError::InitNoResponse);
+        }
+
+        // 2. Mandatory framing & protocol commands matching `current_link = STANDARD_HS_CAN_500K`.
+        for cmd in ["ATH0", "ATCAF1", "ATCFC1", "ATSP6"] {
+            let reply = match with_timeout(
                 client.send_raw(cmd),
                 delay_ms_chunks(&mut delay, config.init_cmd_timeout_ms),
             )
             .await
-                && (reply.contains("OK") || reply.contains('>') || reply.contains("ELM"))
             {
-                ok_any = true;
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => return Err(TimedElmError::Elm(err)),
+                Err(_) => return Err(TimedElmError::Timeout),
+            };
+            let upper = reply.to_ascii_uppercase();
+            if !upper.contains("OK") {
+                return Err(TimedElmError::Elm(AsyncElm327Error::CommandRejected {
+                    cmd: String::from(cmd),
+                    response: reply,
+                }));
             }
         }
-        if !ok_any {
-            return Err(TimedElmError::InitNoResponse);
+
+        // 3. Best-effort formatting & timing commands (tolerate `?` on minimal clones,
+        //    but still propagate stream errors or timeouts so the stream never desynchronizes).
+        for cmd in ["ATL0", "ATS0", "ATAL", "ATST96"] {
+            match with_timeout(
+                client.send_raw(cmd),
+                delay_ms_chunks(&mut delay, config.init_cmd_timeout_ms),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => return Err(TimedElmError::Elm(err)),
+                Err(_) => return Err(TimedElmError::Timeout),
+            }
         }
 
         Ok(Self {
@@ -1602,5 +1650,107 @@ mod tests {
         ));
         assert_eq!(r6, Err(TimedElmError::ResyncFailed));
         assert!(!bus.is_no_response_error(&TimedElmError::ResyncFailed));
+    }
+
+    #[test]
+    fn timed_elm_bus_init_rejects_failed_or_timed_out_mandatory_protocol_setup() {
+        struct CountdownDelay {
+            pending_polls: usize,
+        }
+
+        impl AsyncDelay for CountdownDelay {
+            fn delay_us(&mut self, _us: u32) -> impl Future<Output = ()> + '_ {
+                let mut rem = self.pending_polls;
+                core::future::poll_fn(move |_cx| {
+                    if rem == 0 {
+                        Poll::Ready(())
+                    } else {
+                        rem -= 1;
+                        Poll::Pending
+                    }
+                })
+            }
+        }
+
+        struct BadInitStream {
+            rx_buf: VecDeque<u8>,
+            cmd_acc: Vec<u8>,
+            atsp6_reply: &'static str,
+        }
+
+        impl AsyncByteStream for BadInitStream {
+            type Error = core::convert::Infallible;
+
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                if self.rx_buf.is_empty() {
+                    return Poll::Pending;
+                }
+                let take = buf.len().min(self.rx_buf.len());
+                for slot in &mut buf[..take] {
+                    *slot = self.rx_buf.pop_front().unwrap();
+                }
+                Poll::Ready(Ok(take))
+            }
+
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize, Self::Error>> {
+                for &b in buf {
+                    if b == b'\r' {
+                        let cmd = String::from_utf8_lossy(&self.cmd_acc).into_owned();
+                        self.cmd_acc.clear();
+                        let reply = match cmd.as_str() {
+                            "ATSP6" => self.atsp6_reply,
+                            _ => "OK\r\r>",
+                        };
+                        self.rx_buf.extend(reply.as_bytes());
+                    } else {
+                        self.cmd_acc.push(b);
+                    }
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Case 1: ATSP6 returns `?` -> init MUST fail with CommandRejected (not accept `>`)
+        let rejected = block_on(TimedElmBus::init(
+            BadInitStream {
+                rx_buf: VecDeque::new(),
+                cmd_acc: Vec::new(),
+                atsp6_reply: "?\r\r>",
+            },
+            CountdownDelay { pending_polls: 3 },
+            TimedElmConfig::default(),
+        ));
+        assert!(matches!(
+            rejected,
+            Err(TimedElmError::Elm(AsyncElm327Error::CommandRejected { ref cmd, .. }))
+                if cmd == "ATSP6"
+        ));
+
+        // Case 2: ATSP6 times out -> init MUST fail with Timeout
+        let timed_out = block_on(TimedElmBus::init(
+            BadInitStream {
+                rx_buf: VecDeque::new(),
+                cmd_acc: Vec::new(),
+                atsp6_reply: "",
+            },
+            CountdownDelay { pending_polls: 3 },
+            TimedElmConfig::default(),
+        ));
+        assert!(matches!(timed_out, Err(TimedElmError::Timeout)));
     }
 }

@@ -602,6 +602,8 @@ impl NonBlockingFdStream {
         if unsafe { libc::tcgetattr(raw, &mut tio) } == 0 {
             unsafe {
                 libc::cfmakeraw(&mut tio);
+                tio.c_cflag &= !libc::CRTSCTS;
+                tio.c_cflag |= libc::CLOCAL | libc::CREAD;
                 libc::cfsetispeed(&mut tio, speed);
                 libc::cfsetospeed(&mut tio, speed);
                 libc::tcsetattr(raw, libc::TCSANOW, &tio);
@@ -1009,47 +1011,83 @@ impl NonBlockingBleAttStream {
             )));
         };
 
-        let mut cccd_handle = notify_h.saturating_add(1);
-        let end_h = notify_h.saturating_add(4);
-        let [ns_lo, ns_hi] = notify_h.saturating_add(1).to_le_bytes();
-        let [ne_lo, ne_hi] = end_h.to_le_bytes();
-        if let Some(rsp) = Self::att_roundtrip_async(
-            &mut dgram,
-            reactor,
-            &[att::OP_FIND_INFO_REQ, ns_lo, ns_hi, ne_lo, ne_hi],
-            att::OP_FIND_INFO_RSP,
-            500,
-        )
-        .await
-            && rsp.len() >= 6
-            && rsp[0] == att::OP_FIND_INFO_RSP
-            && rsp[1] == 0x01
-        {
-            let mut pos = 2usize;
-            while pos + 4 <= rsp.len() {
-                let h = u16::from_le_bytes([rsp[pos], rsp[pos + 1]]);
-                let uuid = u16::from_le_bytes([rsp[pos + 2], rsp[pos + 3]]);
-                if uuid == att::UUID_CCCD {
-                    cccd_handle = h;
-                    break;
-                }
-                pos += 4;
+        let desc_end = chars
+            .iter()
+            .filter(|c| c.decl_handle > notify_h)
+            .map(|c| c.decl_handle.saturating_sub(1))
+            .min()
+            .unwrap_or(u16::MAX);
+
+        let mut cccd_handle: Option<u16> = None;
+        let mut cur_h = notify_h.saturating_add(1);
+        for _ in 0..16 {
+            if cur_h > desc_end || cur_h == 0 {
+                break;
             }
+            let [ns_lo, ns_hi] = cur_h.to_le_bytes();
+            let [ne_lo, ne_hi] = desc_end.to_le_bytes();
+            let Some(rsp) = Self::att_roundtrip_async(
+                &mut dgram,
+                reactor,
+                &[att::OP_FIND_INFO_REQ, ns_lo, ns_hi, ne_lo, ne_hi],
+                att::OP_FIND_INFO_RSP,
+                500,
+            )
+            .await
+            else {
+                break;
+            };
+            if rsp.len() < 2 || rsp[0] != att::OP_FIND_INFO_RSP {
+                break;
+            }
+            let fmt = rsp[1];
+            let step = match fmt {
+                0x01 => 4usize,  // 16-bit UUIDs
+                0x02 => 18usize, // 128-bit UUIDs
+                _ => break,
+            };
+            let mut pos = 2usize;
+            let mut last_h = cur_h;
+            let mut stop_scan = false;
+            while pos + step <= rsp.len() {
+                let h = u16::from_le_bytes([rsp[pos], rsp[pos + 1]]);
+                last_h = h;
+                if fmt == 0x01 {
+                    let uuid = u16::from_le_bytes([rsp[pos + 2], rsp[pos + 3]]);
+                    if uuid == att::UUID_CCCD {
+                        cccd_handle = Some(h);
+                        stop_scan = true;
+                        break;
+                    }
+                    if uuid == att::UUID_CHARACTERISTIC {
+                        stop_scan = true;
+                        break;
+                    }
+                }
+                pos += step;
+            }
+            if stop_scan || pos == 2 || last_h >= desc_end || last_h == u16::MAX {
+                break;
+            }
+            cur_h = last_h.saturating_add(1);
         }
 
-        let cccd_val: [u8; 2] = if (notify_props & att::PROP_NOTIFY) != 0 {
-            [0x01, 0x00]
-        } else {
-            [0x02, 0x00]
-        };
-        let [c_lo, c_hi] = cccd_handle.to_le_bytes();
-        let wr = [att::OP_WRITE_REQ, c_lo, c_hi, cccd_val[0], cccd_val[1]];
-        match Self::att_roundtrip_async(&mut dgram, reactor, &wr, att::OP_WRITE_RSP, 600).await {
-            Some(rsp) if rsp.first() == Some(&att::OP_WRITE_RSP) => {}
-            _ => {
-                return Err(LinuxIoError::Message(format!(
-                    "ble-cccd-enable-failed(h=0x{cccd_handle:04x})"
-                )));
+        if let Some(cccd) = cccd_handle {
+            let cccd_val: [u8; 2] = if (notify_props & att::PROP_NOTIFY) != 0 {
+                [0x01, 0x00]
+            } else {
+                [0x02, 0x00]
+            };
+            let [c_lo, c_hi] = cccd.to_le_bytes();
+            let wr = [att::OP_WRITE_REQ, c_lo, c_hi, cccd_val[0], cccd_val[1]];
+            match Self::att_roundtrip_async(&mut dgram, reactor, &wr, att::OP_WRITE_RSP, 600).await
+            {
+                Some(rsp) if rsp.first() == Some(&att::OP_WRITE_RSP) => {}
+                _ => {
+                    return Err(LinuxIoError::Message(format!(
+                        "ble-cccd-enable-failed(h=0x{cccd:04x})"
+                    )));
+                }
             }
         }
 
@@ -1058,7 +1096,7 @@ impl NonBlockingBleAttStream {
             service_end: 0xFFFF,
             notify_handle: notify_h,
             write_handle: write_h,
-            cccd_handle: Some(cccd_handle),
+            cccd_handle,
             write_without_response: (write_props & att::PROP_WRITE_NO_RSP) != 0,
         };
         Ok(AsyncBleGattStream::from_handles(
@@ -2320,5 +2358,194 @@ mod tests {
         let res = Pin::new(&mut stream).poll_write(&mut cx, b"ATZ\r");
         assert_eq!(res, Poll::Ready(Err(LinuxIoError::Os(libc::EPIPE))));
         assert!(!stream.is_alive());
+    }
+
+    #[test]
+    fn open_serial_clears_inherited_crtscts_flow_control_on_pty() {
+        let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(master_raw >= 0);
+        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        assert_eq!(unsafe { libc::grantpt(master_fd.as_raw_fd()) }, 0);
+        assert_eq!(unsafe { libc::unlockpt(master_fd.as_raw_fd()) }, 0);
+
+        let mut name_buf = [0 as libc::c_char; 128];
+        assert_eq!(
+            unsafe {
+                libc::ptsname_r(master_fd.as_raw_fd(), name_buf.as_mut_ptr(), name_buf.len())
+            },
+            0
+        );
+        let name_len = unsafe { libc::strlen(name_buf.as_ptr()) };
+        let slave_path = core::str::from_utf8(unsafe {
+            core::slice::from_raw_parts(name_buf.as_ptr().cast::<u8>(), name_len)
+        })
+        .expect("utf8 pty path");
+
+        // Pre-configure the slave PTY with CRTSCTS enabled.
+        let pre_raw = unsafe { libc::open(name_buf.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(pre_raw >= 0);
+        let pre_fd = unsafe { OwnedFd::from_raw_fd(pre_raw) };
+        let mut tio: libc::termios = unsafe { mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(pre_fd.as_raw_fd(), &mut tio) }, 0);
+        tio.c_cflag |= libc::CRTSCTS;
+        assert_eq!(
+            unsafe { libc::tcsetattr(pre_fd.as_raw_fd(), libc::TCSANOW, &tio) },
+            0
+        );
+
+        let reactor = Rc::new(RefCell::new(PollReactor::new()));
+        let stream = NonBlockingFdStream::open_serial(slave_path, 115_200, reactor)
+            .expect("open_serial must succeed on PTY");
+        let mut after: libc::termios = unsafe { mem::zeroed() };
+        assert_eq!(unsafe { libc::tcgetattr(stream.raw_fd(), &mut after) }, 0);
+        assert_eq!(after.c_cflag & libc::CRTSCTS, 0);
+        assert_ne!(after.c_cflag & libc::CLOCAL, 0);
+        assert_ne!(after.c_cflag & libc::CREAD, 0);
+    }
+
+    #[test]
+    fn nonblocking_ble_fallback_paginates_128bit_descriptor_to_find_cccd() {
+        let mut sv = [-1i32; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let peer_fd = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let reactor = Rc::new(RefCell::new(PollReactor::new()));
+        let dgram = NonBlockingL2capDatagram::from_owned_fd(client_fd, Rc::clone(&reactor));
+
+        let mut ble_fut = pin!(NonBlockingBleAttStream::from_datagram(dgram, &reactor));
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut buf = [0u8; 517];
+        let mut written_handles: Vec<u16> = Vec::new();
+        let mut result: Option<Result<NonBlockingBleAttStream, LinuxIoError>> = None;
+
+        for _ in 0..48 {
+            if let Poll::Ready(out) = ble_fut.as_mut().poll(&mut cx) {
+                result = Some(out);
+                break;
+            }
+            let n = unsafe { libc::read(peer_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                let req = &buf[..n as usize];
+                let rsp: Vec<u8> = match req[0] {
+                    att::OP_EXCHANGE_MTU_REQ => alloc::vec![att::OP_EXCHANGE_MTU_RSP, 0xF7, 0x00],
+                    // Primary service discovery fails so fallback 0x2803 char scan runs.
+                    att::OP_READ_BY_GROUP_TYPE_REQ => alloc::vec![
+                        att::OP_ERROR_RSP,
+                        att::OP_READ_BY_GROUP_TYPE_REQ,
+                        req[1],
+                        req[2],
+                        att::ERR_ATTRIBUTE_NOT_FOUND
+                    ],
+                    // Return 128-bit Base UUID HM-10 FFE1 characteristic: decl=2, val=3.
+                    att::OP_READ_BY_TYPE_REQ => {
+                        let start = u16::from_le_bytes([req[1], req[2]]);
+                        if start <= 2 {
+                            alloc::vec![
+                                att::OP_READ_BY_TYPE_RSP,
+                                21,
+                                0x02,
+                                0x00,
+                                att::PROP_NOTIFY | att::PROP_WRITE_NO_RSP,
+                                0x03,
+                                0x00,
+                                0xFB,
+                                0x34,
+                                0x9B,
+                                0x5F,
+                                0x80,
+                                0x00,
+                                0x00,
+                                0x80,
+                                0x00,
+                                0x10,
+                                0x00,
+                                0x00,
+                                0xE1,
+                                0xFF,
+                                0x00,
+                                0x00,
+                            ]
+                        } else {
+                            alloc::vec![
+                                att::OP_ERROR_RSP,
+                                att::OP_READ_BY_TYPE_REQ,
+                                req[1],
+                                req[2],
+                                att::ERR_ATTRIBUTE_NOT_FOUND
+                            ]
+                        }
+                    }
+                    // Handle 4 is a custom 128-bit descriptor (format 0x02); handle 5 is CCCD 0x2902 (format 0x01).
+                    att::OP_FIND_INFO_REQ => {
+                        let start = u16::from_le_bytes([req[1], req[2]]);
+                        if start <= 4 {
+                            alloc::vec![
+                                att::OP_FIND_INFO_RSP,
+                                0x02,
+                                0x04,
+                                0x00,
+                                1,
+                                2,
+                                3,
+                                4,
+                                5,
+                                6,
+                                7,
+                                8,
+                                9,
+                                10,
+                                11,
+                                12,
+                                13,
+                                14,
+                                15,
+                                16
+                            ]
+                        } else if start == 5 {
+                            alloc::vec![att::OP_FIND_INFO_RSP, 0x01, 0x05, 0x00, 0x02, 0x29]
+                        } else {
+                            alloc::vec![
+                                att::OP_ERROR_RSP,
+                                att::OP_FIND_INFO_REQ,
+                                req[1],
+                                req[2],
+                                att::ERR_ATTRIBUTE_NOT_FOUND
+                            ]
+                        }
+                    }
+                    att::OP_WRITE_REQ if req.len() >= 3 => {
+                        let h = u16::from_le_bytes([req[1], req[2]]);
+                        written_handles.push(h);
+                        if h == 5 {
+                            alloc::vec![att::OP_WRITE_RSP]
+                        } else {
+                            alloc::vec![att::OP_ERROR_RSP, att::OP_WRITE_REQ, req[1], req[2], 0x03]
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                if !rsp.is_empty() {
+                    let _ =
+                        unsafe { libc::write(peer_fd.as_raw_fd(), rsp.as_ptr().cast(), rsp.len()) };
+                }
+            }
+        }
+
+        let stream = result
+            .expect("BLE fallback discovery must complete")
+            .expect("BLE fallback must paginate past 128-bit descriptor to CCCD handle 5");
+        assert_eq!(stream.inner().handles().cccd_handle, Some(5));
+        assert_eq!(written_handles, alloc::vec![5]);
     }
 }
