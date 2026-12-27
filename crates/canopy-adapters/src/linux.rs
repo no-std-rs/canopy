@@ -458,15 +458,35 @@ fn parse_ipv4_host_port(addr: &str) -> Option<([u8; 4], u16)> {
 pub struct NonBlockingFdStream {
     fd: OwnedFd,
     reactor: Rc<RefCell<PollReactor>>,
+    is_socket: bool,
     alive: bool,
+}
+
+fn is_socket_fd(fd: libc::c_int) -> bool {
+    let mut ty: libc::c_int = 0;
+    let mut len = mem::size_of_val(&ty) as libc::socklen_t;
+    unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut ty as *mut libc::c_int).cast(),
+            &mut len,
+        ) == 0
+    }
 }
 
 impl NonBlockingFdStream {
     /// Wrap an already-open non-blocking [`OwnedFd`].
+    ///
+    /// Automatically detects socket fds (via `SO_TYPE`) so writes use `send(..., MSG_NOSIGNAL)`
+    /// to avoid raising `SIGPIPE` in `#![no_std]` hosts.
     pub fn from_owned_fd(fd: OwnedFd, reactor: Rc<RefCell<PollReactor>>) -> Self {
+        let is_socket = is_socket_fd(fd.as_raw_fd());
         Self {
             fd,
             reactor,
+            is_socket,
             alive: true,
         }
     }
@@ -517,6 +537,7 @@ impl NonBlockingFdStream {
         Ok(Self {
             fd,
             reactor,
+            is_socket: true,
             alive: true,
         })
     }
@@ -589,12 +610,17 @@ impl NonBlockingFdStream {
         Ok(Self {
             fd,
             reactor,
+            is_socket: false,
             alive: true,
         })
     }
 
     pub const fn is_alive(&self) -> bool {
         self.alive
+    }
+
+    pub const fn is_socket(&self) -> bool {
+        self.is_socket
     }
 
     pub const fn raw_fd(&self) -> libc::c_int {
@@ -638,7 +664,11 @@ impl AsyncByteStream for NonBlockingFdStream {
         buf: &[u8],
     ) -> Poll<Result<usize, Self::Error>> {
         let raw = self.fd.as_raw_fd();
-        let n = unsafe { libc::write(raw, buf.as_ptr().cast(), buf.len()) };
+        let n = if self.is_socket {
+            unsafe { libc::send(raw, buf.as_ptr().cast(), buf.len(), libc::MSG_NOSIGNAL) }
+        } else {
+            unsafe { libc::write(raw, buf.as_ptr().cast(), buf.len()) }
+        };
         if n >= 0 {
             return Poll::Ready(Ok(n as usize));
         }
@@ -699,7 +729,7 @@ impl AsyncDatagram for NonBlockingL2capDatagram {
         pkt: &[u8],
     ) -> Poll<Result<(), Self::Error>> {
         let raw = self.fd.as_raw_fd();
-        let n = unsafe { libc::write(raw, pkt.as_ptr().cast(), pkt.len()) };
+        let n = unsafe { libc::send(raw, pkt.as_ptr().cast(), pkt.len(), libc::MSG_NOSIGNAL) };
         if n == pkt.len() as isize {
             return Poll::Ready(Ok(()));
         }
@@ -1201,7 +1231,8 @@ impl NonBlockingL2capRfcommStream {
             &reactor,
             timeout_ms,
             poll_fn(|_cx| {
-                let n = unsafe { libc::write(raw, pkt.as_ptr().cast(), pkt.len()) };
+                let n =
+                    unsafe { libc::send(raw, pkt.as_ptr().cast(), pkt.len(), libc::MSG_NOSIGNAL) };
                 if n == pkt.len() as isize {
                     return Poll::Ready(Ok(()));
                 }
@@ -1367,7 +1398,7 @@ impl NonBlockingL2capRfcommStream {
     fn poll_flush_tx(&mut self) -> Poll<Result<(), LinuxIoError>> {
         let raw = self.fd.as_raw_fd();
         while let Some(pkt) = self.tx_queue.front() {
-            let n = unsafe { libc::write(raw, pkt.as_ptr().cast(), pkt.len()) };
+            let n = unsafe { libc::send(raw, pkt.as_ptr().cast(), pkt.len(), libc::MSG_NOSIGNAL) };
             if n == pkt.len() as isize {
                 self.tx_queue.pop_front();
                 continue;
@@ -1381,6 +1412,53 @@ impl NonBlockingL2capRfcommStream {
                 self.alive = false;
                 return Poll::Ready(Err(LinuxIoError::Os(err)));
             }
+            self.alive = false;
+            return Poll::Ready(Err(LinuxIoError::Closed));
+        }
+        Poll::Ready(Ok(()))
+    }
+    /// Read one incoming L2CAP packet to process peer credit grants or control frames
+    /// while preserving any interleaved peer RX data in `rx_queue`.
+    ///
+    /// Returns `Poll::Ready(Ok(()))` when a packet was processed, `Poll::Pending` when the
+    /// socket would block (after registering `POLLIN` on the reactor), or `Err` on EOF/close/OS error.
+    fn poll_pump_rx_for_tx(&mut self) -> Poll<Result<(), LinuxIoError>> {
+        let raw = self.fd.as_raw_fd();
+        let mut pkt = [0u8; 1024];
+        let n = unsafe { libc::read(raw, pkt.as_mut_ptr().cast(), pkt.len()) };
+        if n == 0 {
+            self.alive = false;
+            return Poll::Ready(Err(LinuxIoError::Closed));
+        }
+        if n < 0 {
+            let err = last_errno();
+            if err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EINTR {
+                self.reactor.borrow_mut().want_read(raw);
+                return Poll::Pending;
+            }
+            self.alive = false;
+            return Poll::Ready(Err(LinuxIoError::Os(err)));
+        }
+        let events = self.mux.feed_l2cap_packet(&pkt[..n as usize]);
+        let outgoing = self.mux.take_outgoing();
+        self.tx_queue.extend(outgoing);
+        let mut closed = false;
+        for ev in events {
+            match ev {
+                RfcommMuxEvent::Data { dlci, payload, .. } if dlci == self.dlci => {
+                    self.rx_queue.extend(payload);
+                }
+                RfcommMuxEvent::MuxClosed => closed = true,
+                RfcommMuxEvent::ChannelClosed { dlci, .. }
+                | RfcommMuxEvent::ChannelRejected { dlci, .. }
+                    if dlci == self.dlci =>
+                {
+                    closed = true;
+                }
+                _ => {}
+            }
+        }
+        if closed {
             self.alive = false;
             return Poll::Ready(Err(LinuxIoError::Closed));
         }
@@ -1465,28 +1543,43 @@ impl AsyncByteStream for NonBlockingL2capRfcommStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        match self.poll_flush_tx() {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
-        }
-        let mtu = self
-            .mux
-            .dlci_stats(self.dlci)
-            .map(|s| usize::from(s.mtu))
-            .unwrap_or(127)
-            .clamp(32, 512);
-        let take = buf.len().min(mtu);
-        let dlci = self.dlci;
-        if self.mux.send_data(dlci, &buf[..take]).is_err() {
-            self.alive = false;
-            return Poll::Ready(Err(LinuxIoError::Closed));
-        }
-        let outgoing = self.mux.take_outgoing();
-        self.tx_queue.extend(outgoing);
-        match self.poll_flush_tx() {
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(take)),
+        loop {
+            match self.poll_flush_tx() {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+            let mtu = self
+                .mux
+                .dlci_stats(self.dlci)
+                .map(|s| usize::from(s.mtu))
+                .unwrap_or(127)
+                .clamp(32, 512);
+            let take = buf.len().min(mtu);
+            let dlci = self.dlci;
+            match self.mux.send_data(dlci, &buf[..take]) {
+                Ok(()) => {
+                    let outgoing = self.mux.take_outgoing();
+                    self.tx_queue.extend(outgoing);
+                    return match self.poll_flush_tx() {
+                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(take)),
+                    };
+                }
+                Err("rfcomm-dlci-tx-queue-full") => {
+                    // Per-DLCI credit queue is full: pump incoming L2CAP packets for credit
+                    // replenishments and apply Poll::Pending backpressure instead of closing.
+                    match self.poll_pump_rx_for_tx() {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => continue,
+                    }
+                }
+                Err(_) => {
+                    self.alive = false;
+                    return Poll::Ready(Err(LinuxIoError::Closed));
+                }
+            }
         }
     }
 
@@ -1507,47 +1600,10 @@ impl AsyncByteStream for NonBlockingL2capRfcommStream {
             if !has_pending_mux_tx {
                 return Poll::Ready(Ok(()));
             }
-            // Application bytes are still queued in the multiplexer awaiting peer credits:
-            // process incoming L2CAP packets (preserving any interleaved RX data) until
-            // credits unblock TX or the socket would block.
-            let raw = self.fd.as_raw_fd();
-            let mut pkt = [0u8; 1024];
-            let n = unsafe { libc::read(raw, pkt.as_mut_ptr().cast(), pkt.len()) };
-            if n == 0 {
-                self.alive = false;
-                return Poll::Ready(Err(LinuxIoError::Closed));
-            }
-            if n < 0 {
-                let err = last_errno();
-                if err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EINTR {
-                    self.reactor.borrow_mut().want_read(raw);
-                    return Poll::Pending;
-                }
-                self.alive = false;
-                return Poll::Ready(Err(LinuxIoError::Os(err)));
-            }
-            let events = self.mux.feed_l2cap_packet(&pkt[..n as usize]);
-            let outgoing = self.mux.take_outgoing();
-            self.tx_queue.extend(outgoing);
-            let mut closed = false;
-            for ev in events {
-                match ev {
-                    RfcommMuxEvent::Data { dlci, payload, .. } if dlci == self.dlci => {
-                        self.rx_queue.extend(payload);
-                    }
-                    RfcommMuxEvent::MuxClosed => closed = true,
-                    RfcommMuxEvent::ChannelClosed { dlci, .. }
-                    | RfcommMuxEvent::ChannelRejected { dlci, .. }
-                        if dlci == self.dlci =>
-                    {
-                        closed = true;
-                    }
-                    _ => {}
-                }
-            }
-            if closed {
-                self.alive = false;
-                return Poll::Ready(Err(LinuxIoError::Closed));
+            match self.poll_pump_rx_for_tx() {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
             }
         }
     }
@@ -2138,5 +2194,131 @@ mod tests {
             err,
             LinuxIoError::InvalidInput("unsupported serial baud rate")
         );
+    }
+
+    #[test]
+    fn nonblocking_rfcomm_write_applies_backpressure_when_credit_queue_fills() {
+        let mut sv = [-1i32; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let peer_fd = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let reactor = Rc::new(RefCell::new(PollReactor::new()));
+
+        let mut connect_fut = pin!(NonBlockingL2capRfcommStream::from_connected_fd(
+            client_fd,
+            1,
+            Rc::clone(&reactor),
+        ));
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut peer_mux = L2capRfcommMultiplexer::new_server(&[1]);
+        let mut buf = [0u8; 512];
+        let mut stream = None;
+        for _ in 0..40 {
+            if let Poll::Ready(res) = connect_fut.as_mut().poll(&mut cx) {
+                stream = Some(res.expect("rfcomm handshake"));
+                break;
+            }
+            let n = unsafe { libc::read(peer_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                let _ = peer_mux.feed_l2cap_packet(&buf[..n as usize]);
+                for pkt in peer_mux.take_outgoing() {
+                    let _ =
+                        unsafe { libc::write(peer_fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
+                }
+            }
+            if stream.is_none() && reactor.borrow().deadline_ms().is_some() {
+                let ts = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 15_000_000,
+                };
+                unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+            }
+        }
+        let mut rf = stream.expect("connected");
+
+        // Send 80 frames (> 7 initial credits + 64-frame queue = 71).
+        // First 71 writes succeed; 72nd MUST return Poll::Pending (NOT Err(Closed)) until peer drains & grants credits.
+        let mut sent = 0usize;
+        let mut saw_backpressure = false;
+        let mut peer_frames = 0usize;
+        for _ in 0..400 {
+            if sent < 80 {
+                match Pin::new(&mut rf).poll_write(&mut cx, b"F") {
+                    Poll::Ready(Ok(1)) => sent += 1,
+                    Poll::Pending => saw_backpressure = true,
+                    other => panic!("unexpected write outcome at frame {sent}: {other:?}"),
+                }
+            } else if matches!(Pin::new(&mut rf).poll_flush(&mut cx), Poll::Ready(Ok(())))
+                && peer_frames == 80
+            {
+                break;
+            }
+            if saw_backpressure || sent == 80 {
+                for _ in 0..8 {
+                    let n = unsafe {
+                        libc::read(peer_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    for ev in peer_mux.feed_l2cap_packet(&buf[..n as usize]) {
+                        if let RfcommMuxEvent::Data { dlci: 2, .. } = ev {
+                            peer_frames += 1;
+                        }
+                    }
+                    for pkt in peer_mux.take_outgoing() {
+                        let _ = unsafe {
+                            libc::write(peer_fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len())
+                        };
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_backpressure,
+            "expected Poll::Pending backpressure on 72nd frame"
+        );
+        assert!(rf.is_alive());
+        assert_eq!(sent, 80);
+        assert_eq!(peer_frames, 80);
+    }
+
+    #[test]
+    fn nonblocking_fd_stream_socket_write_returns_epipe_with_msg_nosignal() {
+        let mut sv = [-1i32; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let client_fd = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let peer_fd = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let reactor = Rc::new(RefCell::new(PollReactor::new()));
+        let mut stream = NonBlockingFdStream::from_owned_fd(client_fd, reactor);
+        assert!(stream.is_socket());
+
+        drop(peer_fd);
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let res = Pin::new(&mut stream).poll_write(&mut cx, b"ATZ\r");
+        assert_eq!(res, Poll::Ready(Err(LinuxIoError::Os(libc::EPIPE))));
+        assert!(!stream.is_alive());
     }
 }

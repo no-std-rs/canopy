@@ -60,6 +60,7 @@ impl<E> From<AsyncIoError<E>> for AsyncElm327Error<E> {
 pub struct AsyncElm327Client<S> {
     stream: S,
     current_link: LinkConfig,
+    link_dirty: bool,
     current_header: Option<CanId>,
     current_rx_filter: Option<CanId>,
     current_atcp: Option<u8>,
@@ -74,6 +75,7 @@ impl<S> AsyncElm327Client<S> {
         Self {
             stream,
             current_link: LinkConfig::STANDARD_HS_CAN_500K,
+            link_dirty: false,
             current_header: None,
             current_rx_filter: None,
             current_atcp: None,
@@ -106,8 +108,10 @@ impl<S> AsyncElm327Client<S> {
         self.stream
     }
 
-    /// Invalidate cached `ATSH` / `ATCRA` / `ATCP` state (useful after external bus resets).
+    /// Invalidate cached `ATSP` / `ATSH` / `ATCRA` / `ATCP` state (useful after external bus resets
+    /// or timed-out commands that may have changed adapter protocol or filters).
     pub fn reset_filter_cache(&mut self) {
+        self.link_dirty = true;
         self.current_header = None;
         self.current_rx_filter = None;
         self.current_atcp = None;
@@ -193,7 +197,8 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
         &mut self,
         link: LinkConfig,
     ) -> Result<(), AsyncElm327Error<S::Error>> {
-        if self.current_link.protocol == link.protocol
+        if !self.link_dirty
+            && self.current_link.protocol == link.protocol
             && self.current_link.bitrate == link.bitrate
             && self.current_link.pins == link.pins
         {
@@ -229,6 +234,7 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
             });
         }
         self.current_link = link;
+        self.link_dirty = false;
         self.current_header = None;
         self.current_rx_filter = None;
         self.current_atcp = None;
@@ -240,7 +246,7 @@ impl<S: AsyncByteStream + Unpin> AsyncElm327Client<S> {
             self.current_link.protocol,
             LinkProtocol::Iso15765Can29 | LinkProtocol::J1939
         );
-        if is_29bit == on_29bit {
+        if !self.link_dirty && is_29bit == on_29bit {
             return Ok(());
         }
         let target_link = match (is_29bit, self.current_link.bitrate) {
@@ -853,11 +859,19 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> TimedElmBus<S, D> {
                     self.client.send_raw(cmd).await.map_err(|_| ())?;
                 }
             }
+
+            // 4. Explicitly restore the last confirmed link protocol (e.g. `ATSP6`) in case
+            //    the timed-out exchange switched protocol (such as `ATSP7`) mid-flight.
+            let target_link = self.client.current_link;
+            self.client.reset_filter_cache();
+            self.client
+                .set_link_config(target_link)
+                .await
+                .map_err(|_| ())?;
             Ok(())
         };
 
         let result = with_timeout(resync_fut, delay_ms_chunks(&mut self.delay, timeout_ms)).await;
-        self.client.reset_filter_cache();
         match result {
             Ok(Ok(())) => {
                 self.needs_resync = false;
@@ -865,6 +879,7 @@ impl<S: AsyncByteStream + Unpin, D: AsyncDelay> TimedElmBus<S, D> {
                 Ok(())
             }
             _ => {
+                self.client.reset_filter_cache();
                 self.last_diag = Some(String::from("elm-resync-failed"));
                 Err(TimedElmError::ResyncFailed)
             }
@@ -1458,6 +1473,9 @@ mod tests {
                                 self.atcaf0_enabled = false;
                                 self.rx_buf.extend(b"OK\r\r>");
                             }
+                            // Adapter accepts ATSP7 switch internally, but its reply times out
+                            // before reaching the client (leaving client's cached link at 11-bit).
+                            "ATSP7" => {}
                             // ECU1 (`723`) times out on `1902FF`
                             "1902FF" if self.active_header == "723" => {}
                             // ECU2 (`707`) returns clean empty DTC list only when normal mode is active
@@ -1539,7 +1557,37 @@ mod tests {
         assert!(!bus.stream().atcaf0_enabled);
         assert_eq!(r4, alloc::vec![0x59, 0x02, 0xFF]);
 
-        // 5. If adapter dies and resync fails after a timeout, error is ResyncFailed (fatal!).
+        // 5. Timed-out 29-bit switch (`ATSP7`) must restore 11-bit (`ATSP6`) before next 11-bit exchange.
+        let before_29_len = bus.stream().sent_cmds.len();
+        let r_29 = block_on(bus.exchange_pdu(
+            CanId::Extended(0x18DA_F110),
+            Some(CanId::Extended(0x18DA_10F1)),
+            &[0x19, 0x02, 0xFF],
+        ));
+        assert_eq!(r_29, Err(TimedElmError::Timeout));
+        assert!(
+            bus.stream().sent_cmds[before_29_len..]
+                .iter()
+                .any(|c| c == "ATSP7"),
+            "expected ATSP7 to be sent before 29-bit timeout"
+        );
+        let after_29_len = bus.stream().sent_cmds.len();
+        let r_11 = block_on(bus.exchange_pdu(
+            CanId::Standard(0x707),
+            Some(CanId::Standard(0x727)),
+            &[0x19, 0x02, 0xFF],
+        ))
+        .unwrap();
+        assert_eq!(r_11, alloc::vec![0x59, 0x02, 0xFF]);
+        assert!(
+            bus.stream().sent_cmds[after_29_len..]
+                .iter()
+                .any(|c| c == "ATSP6"),
+            "expected ATSP6 to be restored after timed-out ATSP7 switch: {:?}",
+            &bus.stream().sent_cmds[after_29_len..]
+        );
+
+        // 6. If adapter dies and resync fails after a timeout, error is ResyncFailed (fatal!).
         let r5 = block_on(bus.exchange_pdu(
             CanId::Standard(0x723),
             Some(CanId::Standard(0x735)),

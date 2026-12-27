@@ -225,8 +225,14 @@ mod async_stream {
         ) -> Poll<Result<(), Self::Error>> {
             let (raw_frame, sz) = encode_linux_can_frame(frame, self.fd_enabled);
             let raw_fd = self.fd.as_raw_fd();
-            let n =
-                unsafe { libc::write(raw_fd, (&raw_frame as *const LinuxCanFdFrame).cast(), sz) };
+            let n = unsafe {
+                libc::send(
+                    raw_fd,
+                    (&raw_frame as *const LinuxCanFdFrame).cast(),
+                    sz,
+                    libc::MSG_NOSIGNAL,
+                )
+            };
             if n == sz as isize {
                 return Poll::Ready(Ok(()));
             }
