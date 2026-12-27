@@ -245,6 +245,7 @@ struct DlciState {
     mtu: u16,
     credit_flow: bool,
     tx_credits: u32,
+    rx_credits_remaining: u32,
     rx_since_grant: u32,
     tx_queue: VecDeque<Vec<u8>>,
     rx_frames: u64,
@@ -261,6 +262,7 @@ impl DlciState {
             mtu: DEFAULT_RFCOMM_MTU,
             credit_flow: false,
             tx_credits: 0,
+            rx_credits_remaining: 0,
             rx_since_grant: 0,
             tx_queue: VecDeque::new(),
             rx_frames: 0,
@@ -409,6 +411,8 @@ impl L2capRfcommMultiplexer {
             .or_insert_with(|| DlciState::new(dlci));
         state.phase = DlciPhase::Opening;
         state.mtu = eff_mtu;
+        state.rx_credits_remaining = u32::from(initial_credits);
+        state.rx_since_grant = 0;
         state.pending_client_sabm = true;
 
         let [mtu_lo, mtu_hi] = eff_mtu.to_le_bytes();
@@ -600,9 +604,16 @@ impl L2capRfcommMultiplexer {
                             emit_data = Some(state.channel);
                             if state.credit_flow {
                                 state.rx_since_grant = state.rx_since_grant.saturating_add(1);
-                                if state.rx_since_grant >= CREDIT_REPLENISH_THRESHOLD {
+                                state.rx_credits_remaining =
+                                    state.rx_credits_remaining.saturating_sub(1);
+                                if state.rx_since_grant >= CREDIT_REPLENISH_THRESHOLD
+                                    || state.rx_credits_remaining == 0
+                                {
                                     let grant = state.rx_since_grant.min(16) as u8;
-                                    state.rx_since_grant = 0;
+                                    state.rx_since_grant =
+                                        state.rx_since_grant.saturating_sub(u32::from(grant));
+                                    state.rx_credits_remaining =
+                                        state.rx_credits_remaining.saturating_add(u32::from(grant));
                                     should_grant_credits = Some(grant);
                                 }
                             }
@@ -652,7 +663,9 @@ impl L2capRfcommMultiplexer {
             let grant = pending_grant.take().or_else(|| {
                 if state.credit_flow && state.rx_since_grant > 0 {
                     let g = state.rx_since_grant.min(16) as u8;
-                    state.rx_since_grant = 0;
+                    state.rx_since_grant = state.rx_since_grant.saturating_sub(u32::from(g));
+                    state.rx_credits_remaining =
+                        state.rx_credits_remaining.saturating_add(u32::from(g));
                     Some(g)
                 } else {
                     None
@@ -705,6 +718,8 @@ impl L2capRfcommMultiplexer {
                 state.credit_flow = use_credits;
                 if use_credits {
                     state.tx_credits = u32::from(peer_credits);
+                    state.rx_credits_remaining = u32::from(DEFAULT_INITIAL_CREDITS);
+                    state.rx_since_grant = 0;
                 }
 
                 let [mtu_lo, mtu_hi] = eff_mtu.to_le_bytes();
@@ -948,5 +963,37 @@ mod tests {
         // A 1-frame payload (23 bytes) still fits in the 1 remaining slot.
         client.send_data(dlci, &[b'Y'; 23]).unwrap();
         assert_eq!(client.dlci_stats(dlci).unwrap().queued_tx_frames, 64);
+    }
+
+    #[test]
+    fn rfcomm_replenishes_credits_even_with_small_initial_grant() {
+        let mut client = L2capRfcommMultiplexer::new_client();
+        let mut server = L2capRfcommMultiplexer::new_server(&[1]);
+
+        client.open_mux();
+        let _ = pump_pair(&mut client, &mut server);
+
+        // Grant only 1 initial credit at MTU 23 (below the 4-frame batch threshold).
+        let dlci = client.open_channel(1, 23, 1);
+        let _ = pump_pair(&mut client, &mut server);
+        assert_eq!(server.dlci_stats(dlci).unwrap().tx_credits, 1);
+
+        // Server sends 46 bytes (2 frames); client has no outbound data to piggyback credits on.
+        // Client must replenish as soon as its remaining credit window hits 0 so both frames arrive.
+        let payload = [0x5Au8; 46];
+        server.send_data(dlci, &payload).unwrap();
+        let (c_events, _) = pump_pair(&mut client, &mut server);
+        let received: Vec<u8> = c_events
+            .into_iter()
+            .filter_map(|e| match e {
+                RfcommMuxEvent::Data {
+                    dlci: d, payload, ..
+                } if d == dlci => Some(payload),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(received, payload);
+        assert_eq!(server.dlci_stats(dlci).unwrap().queued_tx_frames, 0);
     }
 }
