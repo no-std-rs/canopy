@@ -1571,8 +1571,10 @@ pub fn discover_known_obd_ble_macs() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::boxed::Box;
-    use core::task::{RawWaker, RawWakerVTable, Waker};
+    use core::{
+        pin::pin,
+        task::{RawWaker, RawWakerVTable, Waker},
+    };
 
     use canopy_db::GarageVehicle;
     use canopy_emu::{EmulatorMode, build_brand_vehicle};
@@ -1611,7 +1613,7 @@ mod tests {
         let peer_fd = unsafe { OwnedFd::from_raw_fd(sv[1]) };
         let reactor = Rc::new(RefCell::new(PollReactor::new()));
 
-        let mut connect_fut = Box::pin(NonBlockingL2capRfcommStream::from_connected_fd(
+        let mut connect_fut = pin!(NonBlockingL2capRfcommStream::from_connected_fd(
             client_fd,
             1,
             Rc::clone(&reactor),
@@ -1653,7 +1655,7 @@ mod tests {
         assert!(rf.mux().dlci_stats(rf.dlci()).unwrap().credit_flow);
 
         let mut elm = AsyncElm327Client::new_uninitialized(rf);
-        let mut cmd_fut = Box::pin(elm.send_raw("ATI"));
+        let mut cmd_fut = pin!(elm.send_raw("ATI"));
         let mut reply: Option<String> = None;
         for _ in 0..16 {
             if let Poll::Ready(r) = cmd_fut.as_mut().poll(&mut cx) {
@@ -1728,7 +1730,7 @@ mod tests {
 
         let reactor = Rc::new(RefCell::new(PollReactor::new()));
         let addr = format!("127.0.0.1:{port}");
-        let mut client_fut = Box::pin(async {
+        let mut client_fut = pin!(async {
             let stream =
                 NonBlockingFdStream::connect_tcp(&addr, 2_000, Rc::clone(&reactor)).await?;
             let delay = MonotonicDelay::new(Rc::clone(&reactor));
@@ -1828,7 +1830,7 @@ mod tests {
         let reactor = Rc::new(RefCell::new(PollReactor::new()));
         let dgram = NonBlockingL2capDatagram::from_owned_fd(client_fd, Rc::clone(&reactor));
 
-        let mut ble_fut = Box::pin(async {
+        let mut ble_fut = pin!(async {
             let stream = NonBlockingBleAttStream::from_datagram(dgram, &reactor).await?;
             assert_eq!(stream.inner().profile(), BleElm327Profile::CaristaFff0);
             let mut elm = AsyncElm327Client::new_uninitialized(stream);
