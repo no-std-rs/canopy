@@ -1554,7 +1554,7 @@ impl AsyncByteStream for NonBlockingL2capRfcommStream {
                 .dlci_stats(self.dlci)
                 .map(|s| usize::from(s.mtu))
                 .unwrap_or(127)
-                .clamp(32, 512);
+                .clamp(23, 512);
             let take = buf.len().min(mtu);
             let dlci = self.dlci;
             match self.mux.send_data(dlci, &buf[..take]) {

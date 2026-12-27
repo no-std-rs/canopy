@@ -436,10 +436,11 @@ impl L2capRfcommMultiplexer {
             return Err("rfcomm-dlci-not-open");
         }
         let chunk_len = usize::from(state.mtu.clamp(23, MAX_RFCOMM_MTU));
+        let needed_frames = data.len().div_ceil(chunk_len);
+        if state.tx_queue.len().saturating_add(needed_frames) > MAX_TX_QUEUE_PER_DLCI {
+            return Err("rfcomm-dlci-tx-queue-full");
+        }
         for chunk in data.chunks(chunk_len) {
-            if state.tx_queue.len() >= MAX_TX_QUEUE_PER_DLCI {
-                return Err("rfcomm-dlci-tx-queue-full");
-            }
             state.tx_queue.push_back(chunk.to_vec());
         }
         self.flush_dlci_tx(dlci);
@@ -910,5 +911,42 @@ mod tests {
         )));
         assert!(client.open_dlcis().is_empty());
         assert!(client.send_data(2, b"after-close").is_err());
+    }
+
+    #[test]
+    fn rfcomm_send_data_is_atomic_when_tx_queue_has_insufficient_capacity() {
+        let mut client = L2capRfcommMultiplexer::new_client();
+        let mut server = L2capRfcommMultiplexer::new_server(&[1]);
+
+        client.open_mux();
+        let _ = pump_pair(&mut client, &mut server);
+        let dlci = client.open_channel(1, 23, DEFAULT_INITIAL_CREDITS);
+        let _ = pump_pair(&mut client, &mut server);
+
+        // Exhaust all initial TX credits without pumping peer credit grants.
+        let credits = client.dlci_stats(dlci).unwrap().tx_credits;
+        for _ in 0..credits {
+            client.send_data(dlci, b"C").unwrap();
+        }
+        let _ = client.take_outgoing();
+        assert_eq!(client.dlci_stats(dlci).unwrap().tx_credits, 0);
+
+        // Fill 63 of 64 queue slots (1 slot remaining).
+        for _ in 0..63 {
+            client.send_data(dlci, b"Q").unwrap();
+        }
+        assert_eq!(client.dlci_stats(dlci).unwrap().queued_tx_frames, 63);
+
+        // A 32-byte payload requires 2 frames at MTU 23 -> MUST fail atomically without queueing prefix!
+        let oversized = [b'Z'; 32];
+        assert_eq!(
+            client.send_data(dlci, &oversized),
+            Err("rfcomm-dlci-tx-queue-full")
+        );
+        assert_eq!(client.dlci_stats(dlci).unwrap().queued_tx_frames, 63);
+
+        // A 1-frame payload (23 bytes) still fits in the 1 remaining slot.
+        client.send_data(dlci, &[b'Y'; 23]).unwrap();
+        assert_eq!(client.dlci_stats(dlci).unwrap().queued_tx_frames, 64);
     }
 }
