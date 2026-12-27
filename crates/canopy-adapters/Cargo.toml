@@ -1,6 +1,3 @@
-[dependencies]
-libc = { version = "0.2", default-features = false, optional = true }
-
 [dependencies.canopy-db]
 workspace = true
 
@@ -10,6 +7,11 @@ workspace = true
 [dependencies.canopy-proto]
 features = ["alloc"]
 workspace = true
+
+[dependencies.libc]
+default-features = false
+optional = true
+version = "0.2"
 
 [features]
 default = []
@@ -22,7 +24,7 @@ description = "Virtual ELM327/STN, VCI, and TCP/PTY adapter bridges + JSONL disc
 keywords = ["elm327", "obd2", "uds", "doip", "no-std"]
 name = "canopy-adapters"
 readme = "../../README.md"
-version = "0.2.0"
+version = "0.3.0"
 
 [package.edition]
 workspace = true

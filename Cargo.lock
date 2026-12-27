@@ -3,55 +3,36 @@
 version = 4
 
 [[package]]
+dependencies = ["canopy-db", "canopy-emu", "canopy-proto", "libc"]
 name = "canopy-adapters"
-version = "0.2.0"
-dependencies = [
- "canopy-db",
- "canopy-emu",
- "canopy-proto",
- "libc",
-]
+version = "0.3.0"
 
 [[package]]
+dependencies = ["canopy-db", "canopy-proto"]
 name = "canopy-capture"
-version = "0.2.0"
-dependencies = [
- "canopy-db",
- "canopy-proto",
-]
+version = "0.3.0"
 
 [[package]]
+dependencies = ["canopy-adapters", "canopy-capture", "canopy-db", "canopy-emu", "canopy-proto"]
 name = "canopy-cli"
-version = "0.2.0"
-dependencies = [
- "canopy-adapters",
- "canopy-capture",
- "canopy-db",
- "canopy-emu",
- "canopy-proto",
-]
+version = "0.3.0"
 
 [[package]]
+dependencies = ["canopy-proto"]
 name = "canopy-db"
-version = "0.2.0"
-dependencies = [
- "canopy-proto",
-]
+version = "0.3.0"
 
 [[package]]
+dependencies = ["canopy-db", "canopy-proto"]
 name = "canopy-emu"
-version = "0.2.0"
-dependencies = [
- "canopy-db",
- "canopy-proto",
-]
+version = "0.2.1"
 
 [[package]]
 name = "canopy-proto"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
-name = "libc"
-version = "0.2.192"
-source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+name = "libc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+version = "0.2.192"
